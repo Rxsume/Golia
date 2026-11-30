@@ -5,6 +5,7 @@ import type {
     FoliumSourcePageStore,
     FoliumText,
 } from '@folia/folium';
+import type { NativeHttpRequestOptions, NativeHttpResponse } from '../../../src/services/onlineMusic/capacitorHttp';
 
 // sources/netease/core/neteaseEnv.ts
 // What the core is handed (createSource's env, core/index.ts) and the few things every file of the core asks of it: the
@@ -16,6 +17,15 @@ import type {
 export interface NeteaseWebEnv {
     /** An address, or a same-origin path; empty where none is configured. */
     apiBase: string;
+    /**
+     * The shell's native HTTP (capacitorHttp's requestNativeHttp): one request to an outside host
+     * that is not stopped by CORS. Where no apiBase is configured (the iOS shell is a static web
+     * build with no backend), the direct mode (netease.ts) talks to the platform's own hosts
+     * through it. Absent where the web build has no native bridge (the plain web).
+     */
+    nativeHttp?: (url: string, options?: NativeHttpRequestOptions) => Promise<NativeHttpResponse>;
+    /** Whether the native HTTP plugin is present in this shell (capacitorHttp's hasNativeHttp). */
+    hasNativeHttp?: () => boolean;
 }
 
 /** What createSource is handed: the desktop client's env, and on the web the web build's pieces. */

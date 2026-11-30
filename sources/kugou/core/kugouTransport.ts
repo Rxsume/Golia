@@ -1,5 +1,6 @@
 import type { FoliumSourceAvailability, FoliumSourceError, FoliumSourceErrorCode, FoliumSourceErrorDetails, FoliumSourcePageStore } from '@folia/folium';
 import { withLoginRequestLimit } from '@folia/folium-source-kit';
+import type { NativeHttpRequestOptions, NativeHttpResponse } from '../../../src/services/onlineMusic/capacitorHttp';
 import { buildKugouAnonymousSearch, buildKugouLegacyPlayInfo, type KugouPlainAnswer } from './kugouRequests';
 
 // sources/kugou/core/kugouTransport.ts
@@ -8,7 +9,8 @@ import { buildKugouAnonymousSearch, buildKugouLegacyPlayInfo, type KugouPlainAns
 //     调 KuGouMusicApi；凭据只在主进程里（加密存着），窗口这边只留一个账号 id 的提示（页面存储的 userid，D604 登记的写入口）。
 //     匿名搜索和旧的播放信息接口也由 main 去问（`anonymousSearch`、`legacyPlayInfo`）：main 自己拼地址，不开任意地址的中转。
 //   - 网页版（src/services/onlineMusic/web/kugou.ts）：直接问配好的 KuGouMusicApi（VITE_KUGOU_API_BASE），会话放在页面存储里
-//     （online_provider:kugou:*，和迁之前同一组键），匿名搜索和旧接口经歌词代理去问。
+//     （online_provider:kugou:*，和迁之前同一组键）；匿名搜索和旧的播放信息接口在有原生桥的壳里（iOS）经原生 HTTP 直连平台，
+//     普通网页版经歌词代理去问。
 // 错误一律是宿主的错（env.error）；酷狗自己说了什么写在错的那句话和 cause 里，kugouFailure.ts 按结构读回来
 // （宿主给错换上音源名时换的是一个新对象，留着 message、cause、httpStatus）。
 
@@ -236,6 +238,15 @@ export interface KugouWebEnv {
     md5(text: string): string;
     /** The lyric proxy's address for `url` (lyricProxyWebUrl). */
     relayUrl(url: string): string;
+    /**
+     * The shell's native HTTP (capacitorHttp's requestNativeHttp): one request to an outside host
+     * that is not stopped by CORS. The anonymous search and the legacy play-info endpoint go
+     * through it where the shell has it (the iOS shell has no lyric proxy to relay through);
+     * the plain web build keeps the relay. Absent where there is no native bridge.
+     */
+    nativeHttp?: (url: string, options?: NativeHttpRequestOptions) => Promise<NativeHttpResponse>;
+    /** Whether the native HTTP plugin is present in this shell (capacitorHttp's hasNativeHttp). */
+    hasNativeHttp?: () => boolean;
 }
 
 /**
@@ -514,11 +525,44 @@ export const createWebKugouTransport = (env: KugouTransportEnv, web: KugouWebEnv
         },
         async anonymousSearch(keyword, page, pagesize) {
             const request = buildKugouAnonymousSearch(keyword, page, pagesize, text => web.md5(text));
+            // The shell's native bridge reaches the platform directly: it sends no CORS headers, so
+            // plain fetch is stopped there, and the shell has no lyric proxy to relay through. The
+            // plain web build has no bridge and keeps the relay. Only a request that never got an
+            // answer falls back; an answer (even a refusal) is read as the platform's verdict.
+            if (web.nativeHttp && web.hasNativeHttp?.()) {
+                let native;
+                try {
+                    native = await web.nativeHttp(request.url, { method: 'GET', headers: request.headers });
+                } catch (error) {
+                    console.warn('[Kugou] anonymous search native request failed, trying the relay', error);
+                }
+                if (native) return readAnonymousSearch(env.error, native.status, native.bodyText);
+            }
             const response = await fetch(web.relayUrl(request.url), { method: 'GET', credentials: 'omit', headers: request.headers });
             return readAnonymousSearch(env.error, response.status, await response.text());
         },
         async legacyPlayInfo(hash) {
             const request = buildKugouLegacyPlayInfo(hash);
+            // The shell's native bridge reaches m.kugou.com directly (see anonymousSearch); the
+            // plain web build keeps the relay. A native answer's status is always m.kugou.com's own.
+            if (web.nativeHttp && web.hasNativeHttp?.()) {
+                let native;
+                try {
+                    native = await web.nativeHttp(request.url, { method: 'GET', headers: request.headers });
+                } catch (error) {
+                    console.warn('[Kugou] legacy playInfo native request failed, trying the relay', error);
+                }
+                if (native) {
+                    if (!native.ok) {
+                        throw env.error('network', `${KUGOU_LEGACY_PLAY_INFO_FAILED}: ${native.status}`, { httpStatus: native.status });
+                    }
+                    try {
+                        return parseJson(native.bodyText);
+                    } catch (cause) {
+                        throw env.error('invalid-response', 'KuGou legacy playInfo returned an unreadable body', { cause });
+                    }
+                }
+            }
             const response = await fetch(web.relayUrl(request.url), { method: 'GET', credentials: 'omit', headers: request.headers });
             if (!response.ok) {
                 const status = isLyricProxyOwnFailureStatus(response.status) ? undefined : response.status;
@@ -539,6 +583,7 @@ export const createWebKugouTransport = (env: KugouTransportEnv, web: KugouWebEnv
         userId: () => store.get('userid') ?? '',
         sessionToken: () => store.get('token') ?? undefined,
         forgetAccount: forgetWebSession,
-        getAvailability: () => (base ? { configured: true } : { configured: false, reason: 'not-configured' }),
+        // The shell's native bridge serves the anonymous search directly, no backend needed.
+        getAvailability: () => (base || web.hasNativeHttp?.() ? { configured: true } : { configured: false, reason: 'not-configured' }),
     };
 };

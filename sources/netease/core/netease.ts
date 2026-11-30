@@ -1,6 +1,9 @@
 import type { FoliumSourceSongAvailability } from '@folia/folium';
 import { errorFields, withLoginRequestLimit } from '@folia/folium-source-kit';
+import QRCode from 'qrcode';
+import { asRecord } from '../../../src/utils/record';
 import { isNeteaseDesktop, neteaseEnv, neteaseError, readNeteaseAnonymousCookie, readNeteaseCookie } from './neteaseEnv';
+import { eapiDecrypt, eapiEncrypt } from './neteaseEapi';
 
 // sources/netease/core/netease.ts
 // The transport: every request to the NetEase API (NeteaseCloudMusicApi Enhanced), and how its answers become this
@@ -373,6 +376,260 @@ const fetchWithCreds = async (endpoint: string, options: RequestInit = {}, limit
 export const requestNeteaseRoute = (route: string, query: string, signal: AbortSignal) => (
     fetchWithCreds(query ? `${route}?${query}` : route, { signal }, 'online')
 );
+
+// --- Direct mode (the web build with no API base) ---
+// The platform's own hosts, talked to directly where the build has no API base configured
+// (the iOS shell is a static web build: there is no backend to forward to). Search, the lyric,
+// the song URL and the QR sign-in use these; everything else still needs the configured backend.
+// The requests go through the shell's native HTTP (env.web.nativeHttp), because a plain fetch
+// would be stopped by CORS: the platform sends no Access-Control-Allow-Origin.
+const NETEASE_DIRECT_BASE = 'https://music.163.com';
+// The eapi host (the Android-app flow): QR sign-in goes here, not the /weapi/ host,
+// because the platform refuses the web flow at the QR-check step with code 8821.
+const NETEASE_EAPI_BASE = 'https://interfacepc.music.163.com';
+// The eapi User-Agent is the platform's own Android app, not a desktop browser:
+// the earlier 2.2.4 shell used exactly this string for its eapi requests, and the
+// platform refuses the QR check with code 8821 when an eapi request carries a
+// desktop UA (lx3 used the desktop UA here and was refused at scan-confirmation).
+const NETEASE_EAPI_USER_AGENT = 'NeteaseMusic/9.1.65.240305144431(91652404314431);Dalvik/2.1.0 (Linux; U; Android 14; Pixel 7 Build/UQ1A.240205.004)';
+
+/**
+ * Whether an API base is configured: the desktop always has its embedded backend, the web
+ * build only where VITE_NETEASE_API_BASE is set. Where it is not, the direct mode below
+ * talks to the platform itself. (The desktop backend being down is not "not configured":
+ * fetchWithCreds then throws NETEASE_API_UNAVAILABLE, as before.)
+ */
+const hasConfiguredApiBase = (): boolean => isNeteaseDesktop() || Boolean(getWebApiBase());
+
+/** The shell's native HTTP for the direct mode; the direct mode cannot run without it. */
+const directNativeHttp = (): NonNullable<ReturnType<typeof neteaseEnv>['web']>['nativeHttp'] & object => {
+    const nativeHttp = neteaseEnv().web?.nativeHttp;
+    if (!nativeHttp) throw neteaseError('unavailable', 'NetEase direct mode needs the native HTTP bridge');
+    return nativeHttp;
+};
+
+// Parse one direct answer body: plain JSON, with an AES-ECB hex fallback —
+// the earlier shell decrypted a hex body the same way it encrypts requests, and
+// a hex answer the reader cannot read would surface as `invalid-response` on the QR
+// check. The fallback only runs when the body is not JSON at all (a JSON body
+// never looks like pure hex).
+const parseNeteaseDirectBody = (bodyText: string): unknown => {
+    try {
+        return JSON.parse(bodyText);
+    } catch {
+        const hex = bodyText.trim().replace(/\s+/g, '');
+        if (/^[0-9a-fA-F]+$/.test(hex) && hex.length % 2 === 0) {
+            try {
+                return JSON.parse(eapiDecrypt(hex));
+            } catch {
+                // Not a readable hex body either.
+            }
+        }
+        throw new Error('NetEase direct request returned an unreadable body');
+    }
+};
+
+// One direct JSON request to the platform, through the native bridge where the shell has it
+// (a plain fetch would be stopped by CORS: the platform sends no Access-Control-Allow-Origin).
+const requestNeteaseDirectJson = async (
+    url: string,
+    options: { method?: string; headers?: Record<string, string>; body?: string } = {},
+): Promise<unknown> => {
+    const response = await directNativeHttp()(url, {
+        method: options.method ?? 'GET',
+        headers: options.headers,
+        body: options.body,
+        timeoutMs: NETEASE_ONLINE_REQUEST_LIMIT_MS,
+    });
+    if (!response.ok) {
+        throw neteaseError('network', `NetEase direct request failed: ${response.status}`);
+    }
+    try {
+        return parseNeteaseDirectBody(response.bodyText);
+    } catch (error) {
+        throw neteaseError('invalid-response', 'NetEase direct request returned an unreadable body', error);
+    }
+};
+
+// The Set-Cookie header of one direct answer, as the `name=value; ...` string the sign-in keeps.
+// Each entry contributes only its first segment (the cookie itself, not its attributes).
+const cookieStringOfDirectResponse = (headers: Record<string, string>): string => {
+    const raw = Object.entries(headers).find(([name]) => name.toLowerCase() === 'set-cookie')?.[1];
+    if (!raw) return '';
+    return raw
+        .split(/,(?=\s*[^;,=\s]+=)/)
+        .map(entry => entry.split(';')[0].trim())
+        .filter(Boolean)
+        .join('; ');
+};
+
+// The Android-app device identity (lx8): the platform's risk control expects a
+// stable device on every eapi request. The earlier 2.2.4 shell sent this cookie
+// jar on every request (its `folia_inapp_netease_cookie` localStorage object,
+// filled from the defaults below and persisted); lx7 sent no Cookie at all on
+// a fresh sign-in, so each request looked like a brand-new anonymous device and
+// the QR confirmation was refused as "device environment abnormal". deviceId is
+// generated once and reused forever — a fresh one per request would be worse
+// than none. Only device-identity items live here: the sign-in cookie stays in
+// the `netease/cookie` slot and is written only on QR confirmation (803), so a
+// logout never leaves a stale sign-in behind in this jar.
+const NETEASE_DEVICE_COOKIE_DEFAULTS: Record<string, string> = {
+    os: 'android',
+    appver: '9.1.65',
+    osver: '14',
+    channel: 'netease',
+    resolution: '1920x1080',
+    mobilename: 'Pixel 7',
+};
+
+// The 32-hex device id: 16 random bytes, generated once, then reused forever
+// (the earlier shell's `Et(32)`).
+const generateNeteaseDeviceId = (): string => {
+    const bytes = new Uint8Array(16);
+    const cryptoRef = typeof globalThis.crypto !== 'undefined' ? globalThis.crypto : undefined;
+    if (cryptoRef && typeof cryptoRef.getRandomValues === 'function') {
+        cryptoRef.getRandomValues(bytes);
+    } else {
+        for (let i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256);
+    }
+    return Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+};
+
+// Read the persisted device jar, filling any missing item from the defaults
+// (and stamping buildver once, at first creation) and writing it back.
+const readNeteaseDeviceCookie = (): Record<string, string> => {
+    let stored: Record<string, unknown>;
+    try {
+        stored = asRecord(JSON.parse(neteaseEnv().pageStore('netease').get('device') ?? '{}')) ?? {};
+    } catch {
+        stored = {};
+    }
+    const device: Record<string, string> = {};
+    for (const [key, value] of Object.entries(stored)) {
+        if (typeof value === 'string' && value) device[key] = value;
+    }
+    let changed = false;
+    for (const [key, value] of Object.entries(NETEASE_DEVICE_COOKIE_DEFAULTS)) {
+        if (!device[key]) { device[key] = value; changed = true; }
+    }
+    if (!device.deviceId) { device.deviceId = generateNeteaseDeviceId(); changed = true; }
+    if (!device.buildver) { device.buildver = String(Math.floor(Date.now() / 1000)); changed = true; }
+    if (changed) neteaseEnv().pageStore('netease').set('device', JSON.stringify(device));
+    return device;
+};
+
+const writeNeteaseDeviceCookie = (device: Record<string, string>): void => {
+    neteaseEnv().pageStore('netease').set('device', JSON.stringify(device));
+};
+
+// The device jar as a `k=v; k=v; ...` Cookie header value.
+const neteaseDeviceCookieString = (): string => {
+    const device = readNeteaseDeviceCookie();
+    return Object.entries(device).map(([key, value]) => `${key}=${value}`).join('; ');
+};
+
+// Merge one answer's Set-Cookie into the device jar. Only device-identity
+// items are kept here (the platform hands back NMTID on every eapi answer);
+// sign-in items (MUSIC_U, __csrf, ...) stay out — they live in the
+// `netease/cookie` slot, are written only on QR confirmation (803), and a
+// logout must not leave them behind in this jar. (The earlier shell merged
+// everything into its single jar; lx7 keeps the two slots apart on purpose.)
+const mergeNeteaseDeviceCookie = (cookieString: string): void => {
+    if (!cookieString) return;
+    const device = readNeteaseDeviceCookie();
+    let changed = false;
+    for (const entry of cookieString.split(';')) {
+        const trimmed = entry.trim();
+        const eq = trimmed.indexOf('=');
+        if (eq <= 0) continue;
+        const name = trimmed.slice(0, eq).trim();
+        const value = trimmed.slice(eq + 1).trim();
+        if (name.toLowerCase() !== 'nmtid' || !value) continue;
+        if (device.NMTID !== value) { device.NMTID = value; changed = true; }
+    }
+    if (changed) writeNeteaseDeviceCookie(device);
+};
+
+// The Cookie header of every eapi request: the device jar, plus the stored
+// sign-in cookie where one exists (its items win on a name clash).
+const eapiCookieHeader = (): string => {
+    const device = neteaseDeviceCookieString();
+    const login = readNeteaseCookie();
+    if (!login) return device;
+    const merged = new Map<string, string>();
+    for (const entry of device.split(';')) {
+        const trimmed = entry.trim();
+        const eq = trimmed.indexOf('=');
+        if (eq > 0) merged.set(trimmed.slice(0, eq).trim(), trimmed.slice(eq + 1).trim());
+    }
+    for (const entry of login.split(';')) {
+        const trimmed = entry.trim();
+        const eq = trimmed.indexOf('=');
+        if (eq > 0) merged.set(trimmed.slice(0, eq).trim(), trimmed.slice(eq + 1).trim());
+    }
+    return [...merged.entries()].map(([key, value]) => `${key}=${value}`).join('; ');
+};
+
+// One eapi request: the encrypted POST to the platform's /eapi/ URL (the Android-app
+// flow), with the device Cookie always sent (see eapiCookieHeader). The answer's
+// Set-Cookie header is kept too: the QR check's login cookie arrives that way as
+// well as in the body, and every answer carries a fresh NMTID for the device jar.
+// The /eapi/ path is the api path with its leading /api/ stripped.
+const requestNeteaseEapiWithCookie = async (path: string, payload: Record<string, unknown>): Promise<{ body: Record<string, unknown>; cookie: string }> => {
+    const params = eapiEncrypt(path, payload);
+    const headers: Record<string, string> = {
+        'User-Agent': NETEASE_EAPI_USER_AGENT,
+        'Content-Type': 'application/x-www-form-urlencoded;charset=utf-8',
+        // Always sent, even with no sign-in yet: the device jar is what the
+        // platform's risk control ties the request to (see eapiCookieHeader).
+        Cookie: eapiCookieHeader(),
+    };
+    const response = await directNativeHttp()(`${NETEASE_EAPI_BASE}/eapi/${path.replace(/^\/api\//, '')}`, {
+        method: 'POST',
+        headers,
+        body: new URLSearchParams({ params }).toString(),
+        timeoutMs: NETEASE_ONLINE_REQUEST_LIMIT_MS,
+    });
+    if (!response.ok) {
+        throw neteaseError('network', `NetEase direct request failed: ${response.status}`);
+    }
+    let body: Record<string, unknown>;
+    try {
+        body = asRecord(parseNeteaseDirectBody(response.bodyText)) ?? {};
+    } catch (error) {
+        throw neteaseError('invalid-response', 'NetEase direct request returned an unreadable body', error);
+    }
+    return { body, cookie: cookieStringOfDirectResponse(response.headers) };
+};
+
+// Direct search: the platform's own search endpoint answers anonymously, no cookie needed.
+const requestNeteaseDirectCloudSearch = async (keywords: string, limit: number, offset: number, type: 1 | 10 | 1000): Promise<Record<string, unknown>> => {
+    const body = new URLSearchParams({
+        s: keywords,
+        type: String(type),
+        limit: String(limit),
+        offset: String(offset),
+    });
+    const parsed = await requestNeteaseDirectJson(`${NETEASE_DIRECT_BASE}/api/cloudsearch/pc`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: body.toString(),
+    });
+    return asRecord(parsed) ?? {};
+};
+
+// Direct lyric: the platform's own lyric endpoint answers anonymously, no cookie needed
+// (verified live 2026-11-14: id 108485, Always Online, returns code 200 with lrc.lyric,
+// 1354 chars). The shape matches what the backend's /lyric/new returns, so the provider
+// needs no change. Anonymous direct has no yrc (word-by-word); that can come from the
+// auto-match's other sources.
+const requestNeteaseDirectLyric = async (id: number): Promise<Record<string, unknown>> => {
+    const parsed = await requestNeteaseDirectJson(
+        `${NETEASE_DIRECT_BASE}/api/song/lyric?id=${id}&lv=-1&kv=-1&tv=-1`,
+        { method: 'GET' },
+    );
+    return asRecord(parsed) ?? {};
+};
 
 /** What the module keeps between requests: the backend's port and whether this API build has the replacement route. */
 export const resetNeteaseTransport = (): void => {
@@ -829,15 +1086,52 @@ export const neteaseApi = {
     },
 
     getQrKey: async () => {
-        return fetchWithCreds(`/login/qr/key`, {}, 'sign-in');
+        if (hasConfiguredApiBase()) {
+            return fetchWithCreds(`/login/qr/key`, {}, 'sign-in');
+        }
+        // eapi, not weapi: the platform refuses the web flow at the QR-check step with
+        // code 8821 ("switch login method or upgrade"); the app flow is accepted.
+        // The WithCookie variant, so the answer's NMTID lands in the device jar:
+        // the platform ties the key to the device that created it, and the QR
+        // confirmation is refused when the checking request looks like a new device.
+        const { body, cookie } = await requestNeteaseEapiWithCookie('/api/login/qrcode/unikey', { type: 3 });
+        mergeNeteaseDeviceCookie(cookie);
+        const unikey = body.unikey;
+        if (typeof unikey !== 'string' || !unikey) {
+            throw neteaseError('invalid-response', 'NetEase QR key request returned no key');
+        }
+        return { code: 200, data: { unikey } };
     },
 
     createQr: async (key: string) => {
-        return fetchWithCreds(`/login/qr/create?key=${key}&qrimg=true`, {}, 'sign-in');
+        if (hasConfiguredApiBase()) {
+            return fetchWithCreds(`/login/qr/create?key=${key}&qrimg=true`, {}, 'sign-in');
+        }
+        // The backend renders this same URL into a QR image; without a backend the renderer does it.
+        const qrurl = `https://music.163.com/login?codekey=${key}`;
+        const qrimg = await QRCode.toDataURL(qrurl);
+        return { code: 200, data: { qrurl, qrimg } };
     },
 
     checkQr: async (key: string) => {
-        return fetchWithCreds(`/login/qr/check?key=${key}`, {}, 'sign-in');
+        if (hasConfiguredApiBase()) {
+            return fetchWithCreds(`/login/qr/check?key=${key}`, {}, 'sign-in');
+        }
+        // eapi, not weapi: the web flow is refused here with code 8821 once scanned.
+        const { body, cookie } = await requestNeteaseEapiWithCookie('/api/login/qrcode/client/login', { key, type: 3 });
+        // The answer's NMTID goes into the device jar on every poll (801 waiting /
+        // 802 scanned included), so the checking requests keep the same device
+        // identity as the request that created the key. The sign-in cookie itself
+        // is still only written by the provider, on confirmation (803).
+        mergeNeteaseDeviceCookie(cookie);
+        // The login cookie arrives in the answer body (a string) and in Set-Cookie; the provider
+        // keeps it only where it is a string, so hand it over as one either way.
+        const bodyCookie = typeof body.cookie === 'string' && body.cookie
+            ? body.cookie
+            : Array.isArray(body.cookie)
+                ? body.cookie.map((entry: unknown) => String(entry).split(';')[0].trim()).filter(Boolean).join('; ')
+                : '';
+        return { ...body, ...(bodyCookie || cookie ? { cookie: bodyCookie || cookie } : {}) };
     },
 
     getLoginStatus: async () => {
@@ -1015,10 +1309,37 @@ export const neteaseApi = {
     // 'standard' often returns null or invalid links for VIP content even if logged in.
     // randomCNIP=true added to improve success rate for some restricted tracks
     // https=true ensures URLs are returned with HTTPS protocol to avoid mixed content issues
+        if (!hasConfiguredApiBase()) {
+            // Direct eapi song URL (the Android-app flow): free songs answer with a URL
+            // here, no backend needed. A song the platform will not serve this way
+            // (url null, code 404) falls through to the configured-backend path, which
+            // throws the not-configured error and lets the LX fallback take over.
+            try {
+                const { body: direct, cookie } = await requestNeteaseEapiWithCookie('/api/song/enhance/player/url/v1', {
+                    ids: JSON.stringify([id]),
+                    level,
+                    encodeType: 'flac',
+                });
+                // The answer's NMTID goes into the device jar, same as the QR flow: the
+                // platform hands back a fresh NMTID on every eapi answer, and the jar must
+                // not go stale at the last QR poll once the user is signed in (lx8 review).
+                mergeNeteaseDeviceCookie(cookie);
+                const first: unknown = Array.isArray(direct.data) ? direct.data[0] : undefined;
+                const firstUrl = (first as { url?: unknown } | null | undefined)?.url;
+                if (typeof firstUrl === 'string' && firstUrl) {
+                    return direct;
+                }
+            } catch {
+                // A direct failure is not the song's verdict; the fallback chain decides.
+            }
+        }
         return fetchWithCreds(`/song/url/v1?id=${id}&level=${level}&randomCNIP=true&https=true`, {}, 'online');
     },
 
     getLyric: async (id: number) => {
+        if (!hasConfiguredApiBase()) {
+            return requestNeteaseDirectLyric(id);
+        }
         return fetchWithCreds(`/lyric/new?id=${id}`);
     },
 
@@ -1074,7 +1395,10 @@ export const neteaseApi = {
     // `type`: 1 songs (the default, left out of the URL), 10 albums, 1000 playlists.
     cloudSearch: async (keywords: string, limit = 30, offset = 0, type: 1 | 10 | 1000 = 1) => {
         const typeParam = type === 1 ? '' : `&type=${type}`;
-        const res = await fetchWithCreds(`/cloudsearch?keywords=${encodeURIComponent(keywords)}&limit=${limit}&offset=${offset}${typeParam}`);
+        // No backend configured: the platform's own search endpoint answers directly.
+        const res: NeteaseAnswer = hasConfiguredApiBase()
+            ? await fetchWithCreds(`/cloudsearch?keywords=${encodeURIComponent(keywords)}&limit=${limit}&offset=${offset}${typeParam}`)
+            : await requestNeteaseDirectCloudSearch(keywords, limit, offset, type);
         if (res.result && type === 1) {
             res.result.songs = mergeSongsWithPrivileges(res.result.songs, res.result.privileges ?? res.privileges);
         }
