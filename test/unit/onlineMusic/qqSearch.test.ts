@@ -103,13 +103,15 @@ describe('searchQqSongs', () => {
         expect(page.items[0]?.sourceRef).toMatchObject({ providerId: 'qq', mediaId: '003rJSwm3TechU' });
     });
 
-    it('keeps an empty first page when the backend still reports more', async () => {
+    it('retries anonymously when the session returns an empty first page even if the backend reports more', async () => {
+        vi.spyOn(console, 'warn').mockImplementation(() => {});
         requestMock.mockResolvedValue({ code: 200, more: true, items: [] });
+        searchQQSongsMock.mockResolvedValue([ANONYMOUS_RESULT]);
 
         const page = await searchQqSongs('海阔天空', 20, 0);
 
-        expect(searchQQSongsMock).not.toHaveBeenCalled();
-        expect(page).toMatchObject({ items: [], hasMore: true });
+        expect(searchQQSongsMock).toHaveBeenCalledWith('海阔天空', 1, 20);
+        expect(page.items[0]?.sourceRef).toMatchObject({ providerId: 'qq', mediaId: '003rJSwm3TechU' });
     });
 
     it('does not retry anonymously on later pages', async () => {

@@ -2,7 +2,7 @@ import type { FoliumSourceCollection, FoliumSourcePage, FoliumSourceSong } from 
 import { isQqError, qqError } from './qqEnv';
 import { searchQQSongs } from './qqLyricProvider';
 import { normalizeQqCollection, normalizeQqSong } from './qqNormalize';
-import { hasUsableQqSession, requestQq } from './qqTransport';
+import { getQqRemoteApiBase, hasUsableQqSession, requestQq } from './qqTransport';
 
 // sources/qq/core/qqSearch.ts
 //
@@ -72,13 +72,41 @@ const searchWithSession = async (keyword: string, page: number, pageSize: number
     };
 };
 
+// Worker（Cloudflare 出口）搜歌：不带会话。本机直连（匿名 musicu、本机后端）被上游按 IP 风控时，
+// 这条路走 Cloudflare 的出口，不受本机 IP 影响。没有远程后端（桌面版）时返回 null。
+const searchViaWorker = async (keyword: string, page: number, pageSize: number): Promise<FoliumSourcePage<FoliumSourceSong> | null> => {
+    const base = getQqRemoteApiBase();
+    if (!base) return null;
+    const query = new URLSearchParams({
+        keyword, type: 'song', page: String(page), limit: String(pageSize), timestamp: String(Date.now()),
+    });
+    const answer = await fetch(`${base}/search?${query}`, { signal: AbortSignal.timeout(20_000) });
+    if (!answer.ok) throw new Error(`QQ worker search failed: ${answer.status}`);
+    const body = await answer.json() as { items?: unknown; more?: unknown; total?: unknown };
+    if (!Array.isArray(body?.items)) throw new Error('QQ worker search returned no items');
+    const items = body.items.map(normalizeQqSong);
+    const total = Number(body.total);
+    console.warn(`[QQSearch] worker page items=${items.length}`);
+    return {
+        items,
+        ...(Number.isSafeInteger(total) && total >= 0 ? { total } : {}),
+        hasMore: body.more === true,
+        nextOffset: page * pageSize,
+    };
+};
+
 const searchAnonymously = async (keyword: string, page: number, pageSize: number): Promise<FoliumSourcePage<FoliumSourceSong>> => {
     let results;
     try {
         results = await searchQQSongs(keyword, page, pageSize);
     } catch (error) {
         console.warn('[QQSearch] anonymous search threw', error);
-        // 被拒不能当成「搜不到」：抛出去，搜索页才显示错误与重试。上游的码和抛出的错留在 cause 上。
+        // 本机直连被拒时先试 Worker 出口；Worker 也救不回才把拒绝抛出去，搜索页才显示错误与重试。
+        const worker = await searchViaWorker(keyword, page, pageSize).catch((workerError: unknown) => {
+            console.warn('[QQSearch] worker search failed after anonymous rejection', workerError);
+            return null;
+        });
+        if (worker && worker.items.length > 0) return worker;
         const upstreamCode = readUpstreamCode(error);
         throw qqError(
             'network',
@@ -88,6 +116,14 @@ const searchAnonymously = async (keyword: string, page: number, pageSize: number
     }
     const items = results;
     console.warn(`[QQSearch] anonymous page items=${items.length}`);
+    if (items.length === 0) {
+        // 本机直连回空清单（上游按 IP 风控时就是 200 + 空）：试 Worker 出口。
+        const worker = await searchViaWorker(keyword, page, pageSize).catch((workerError: unknown) => {
+            console.warn('[QQSearch] worker search failed after empty anonymous page', workerError);
+            return null;
+        });
+        if (worker && worker.items.length > 0) return worker;
+    }
     return { items, hasMore: items.length === pageSize, nextOffset: page * pageSize };
 };
 
