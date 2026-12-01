@@ -49,12 +49,14 @@ async function requestQQ(method: string, module: string, param: unknown): Promis
         Cookie: 'tmeLoginType=-1;',
         'User-Agent': 'okhttp/3.14.9',
     });
+    console.warn(`[QQSearch] requestQQ ${method} status=${response.status} textLen=${response.text.length}`);
     if (response.status < 200 || response.status > 299) {
         throw new Error(`QQ Music API request failed: ${response.status}`);
     }
 
     const data = fieldsOf(JSON.parse(response.text));
     const request = fieldsOf(data?.request);
+    console.warn(`[QQSearch] requestQQ ${method} code=${String(data?.code)} requestCode=${String(request?.code)}`);
     if (data?.code !== 0 || request?.code !== 0) {
         throw new Error(`QQ Music API error: code ${String(data?.code || request?.code)}`);
     }

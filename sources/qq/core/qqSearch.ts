@@ -77,6 +77,7 @@ const searchAnonymously = async (keyword: string, page: number, pageSize: number
     try {
         results = await searchQQSongs(keyword, page, pageSize);
     } catch (error) {
+        console.warn('[QQSearch] anonymous search threw', error);
         // 被拒不能当成「搜不到」：抛出去，搜索页才显示错误与重试。上游的码和抛出的错留在 cause 上。
         const upstreamCode = readUpstreamCode(error);
         throw qqError(
@@ -86,6 +87,7 @@ const searchAnonymously = async (keyword: string, page: number, pageSize: number
         );
     }
     const items = results;
+    console.warn(`[QQSearch] anonymous page items=${items.length}`);
     return { items, hasMore: items.length === pageSize, nextOffset: page * pageSize };
 };
 
@@ -101,6 +103,7 @@ export const searchQqSongs = async (query: string, limit: number, offset: number
     const pageSize = Math.max(1, Math.min(limit, QQ_SEARCH_MAX_PAGE_SIZE));
     const page = Math.floor(Math.max(0, offset) / pageSize) + 1;
 
+    console.warn(`[QQSearch] search keyword="${keyword}" page=${page} hasSession=${hasUsableQqSession()}`);
     if (hasUsableQqSession()) {
         // 首页已确认会拿到空清单时，后续页直接走匿名，别让列表又断在 20 条。
         if (offset > 0 && anonymousSearchFallbackKeywords.has(keyword)) {
@@ -108,9 +111,10 @@ export const searchQqSongs = async (query: string, limit: number, offset: number
         }
         try {
             const sessionPage = await searchWithSession(keyword, page, pageSize);
+            console.warn(`[QQSearch] session page items=${sessionPage.items.length} hasMore=${sessionPage.hasMore}`);
             // 会话路径固定送 search_type 0；上游对部分账号会回 200 + 空清单（匿名路径的 7 正常）。
-            // 只有第一页又空又没有下一页时才重试匿名，别把上游的拒绝显示成「没有结果」。
-            if (sessionPage.items.length > 0 || sessionPage.hasMore) {
+            // 第一页只要是空清单就重试匿名（哪怕后端说还有下一页），别把上游的拒绝显示成「没有结果」。
+            if (sessionPage.items.length > 0) {
                 if (offset === 0) forgetAnonymousSearchFallback(keyword);
                 return sessionPage;
             }

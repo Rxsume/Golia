@@ -734,12 +734,15 @@ export const sendQqMusicuPayload = async (
                         headers,
                         body: JSON.stringify(payload),
                     });
+                    console.warn(`[QQSearch] musicu native status=${native.status} ok=${native.ok} bodyLen=${native.bodyText.length}`);
                     const retryAfterEntry = Object.entries(native.headers).find(([key]) => key.toLowerCase() === 'retry-after');
                     const retryAfter: string | null = retryAfterEntry?.[1] ?? null;
                     return { status: native.status, text: native.ok ? native.bodyText : '', retryAfter, direct: true };
                 } catch (error) {
                     console.warn('[QQ] musicu native request failed, trying the relay', error);
                 }
+            } else {
+                console.warn('[QQSearch] musicu: no native HTTP bridge, using relay fetch');
             }
             const response = await fetch(url, { ...init, signal });
             return {
