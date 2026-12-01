@@ -4,7 +4,7 @@
 // 网页版经歌词代理去问。纯函数，md5 由调用方给（main 用 node:crypto，网页版用 blueimp-md5）。
 
 const ANONYMOUS_SEARCH_SALT = 'LnT6xpN3khm36zse0QzvmgTZ3waWdRSA';
-const ANONYMOUS_SEARCH_URL = 'http://complexsearch.kugou.com/v2/search/song';
+const ANONYMOUS_SEARCH_URL = 'https://complexsearch.kugou.com/v2/search/song';
 const LEGACY_PLAY_INFO_URL = 'https://m.kugou.com/app/i/getSongInfo.php';
 
 /** A request to make: the address and the headers it goes with. */

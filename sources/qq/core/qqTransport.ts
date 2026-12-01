@@ -701,6 +701,7 @@ const readRetryAfterHeader = (raw: string | null | undefined): number | undefine
 export const sendQqMusicuPayload = async (
     payload: unknown,
     limitMs: number,
+    extraHeaders?: Record<string, string>,
 ): Promise<{ status: number; text: string; retryAfter?: string | null; direct: boolean }> => {
     const env = qqEnv();
     if (!env.web) {
@@ -714,11 +715,12 @@ export const sendQqMusicuPayload = async (
         return { ...reply, direct: true };
     }
     const url = env.web.relayUrl(QQ_MUSICU_URL);
+    const headers = { 'Content-Type': 'application/json', ...extraHeaders };
     const init: RequestInit = {
         method: 'POST',
         // 网页版要带上同源的 cookie：Vercel 的部署保护靠它放行。
         credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify(payload),
     };
     try {
@@ -729,7 +731,7 @@ export const sendQqMusicuPayload = async (
                 try {
                     const native = await requestNativeHttp(QQ_MUSICU_URL, {
                         method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
+                        headers,
                         body: JSON.stringify(payload),
                     });
                     const retryAfterEntry = Object.entries(native.headers).find(([key]) => key.toLowerCase() === 'retry-after');

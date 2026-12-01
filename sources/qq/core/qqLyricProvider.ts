@@ -19,8 +19,10 @@ const fieldsOf = (value: unknown): Fields | undefined => (
 const hexOf = (value: unknown): string => (typeof value === 'string' ? value : '');
 
 /**
- * Sends one request to musicu as the lite client. Before, the page also set a Cookie and a User-Agent header here; a
- * page cannot set either (fetch drops them), so neither was ever sent, and the main entry does not send them now.
+ * Sends one request to musicu as the lite client. The lite client's guest cookie and
+ * Android User-Agent go with it: a plain fetch drops both, but the shell's native
+ * bridge (capacitorHttp) sends them, and the platform's anonymous search is answered
+ * for the lite client these name (lx27 sent them the same way).
  */
 async function requestQQ(method: string, module: string, param: unknown): Promise<Fields | undefined> {
     const payload = {
@@ -43,7 +45,10 @@ async function requestQQ(method: string, module: string, param: unknown): Promis
         },
     };
 
-    const response = await sendQqMusicuPayload(payload, QQ_LYRIC_REQUEST_LIMIT_MS);
+    const response = await sendQqMusicuPayload(payload, QQ_LYRIC_REQUEST_LIMIT_MS, {
+        Cookie: 'tmeLoginType=-1;',
+        'User-Agent': 'okhttp/3.14.9',
+    });
     if (response.status < 200 || response.status > 299) {
         throw new Error(`QQ Music API request failed: ${response.status}`);
     }
