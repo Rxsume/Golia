@@ -99,7 +99,9 @@ struct PluginIndex: Codable, Identifiable, Hashable, Sendable {
 
 /// Installs, enables and runs plugins, and registers what they serve:
 /// platforms into `PlatformRegistry`, stream sources into `AudioSourceResolver`.
-/// Coda ships no plugin and no plugin index (docs/architecture/plugin-system.md §8).
+/// Golia ships one built-in plugin index (the 插件源合集 below) so the plugin
+/// page is useful on first launch; plugins themselves still install only
+/// when the user taps 安装.
 @MainActor
 final class PluginManager: ObservableObject {
     static let shared = PluginManager()
@@ -171,6 +173,14 @@ final class PluginManager: ObservableObject {
         UserDefaults.standard.dictionary(forKey: awaitingKey) as? [String: String] ?? [:]
 
     private static let registryFile = "registry.json"
+    /// Built-in plugin index （插件源合集， auto-synced): GitHub direct first,
+    /// mirror as fallback when the direct fetch fails.
+    static let builtInIndexURL = "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/index.json"
+    static let builtInIndexMirrorURL = "https://coda-plugins-bot.2849846457.workers.dev/index.json"
+    private static let builtInIndexRemovedKey = "plugins.builtInIndexRemoved"
+    /// Plugins bundled with the app and installed+enabled by default.
+    static let bundledPluginIDs = ["applemusic", "netease", "podcast", "qq"]
+    private static let bundledSeededKey = "plugins.bundledSeeded"
     private static let awaitingKey = "plugins.awaitingApproval"
     private static let trustsSyncedKey = "plugins.trustsSynced"
     private static let startingKey = "plugins.startingPlugin"
@@ -193,6 +203,8 @@ final class PluginManager: ObservableObject {
         let task = Task { @MainActor in
             PluginInterface.shared.install()
             load()
+            seedBuiltInIndex()
+            await seedBundledPlugins()
             #if DEBUG
             loadDevelopmentPlugins()
             #endif
@@ -225,6 +237,51 @@ final class PluginManager: ObservableObject {
         let registry = Registry(plugins: plugins.filter { !$0.isDevelopment }, states: states, indexes: indexes)
         guard let data = try? JSONEncoder().encode(registry) else { return }
         try? data.write(to: PluginDirectories.packages.appendingPathComponent(Self.registryFile), options: .atomic)
+    }
+
+    /// The built-in 插件源合集 index, present unless the user removed it.
+    private func seedBuiltInIndex() {
+        guard !UserDefaults.standard.bool(forKey: Self.builtInIndexRemovedKey),
+              !indexes.contains(where: { $0.url == Self.builtInIndexURL || $0.url == Self.builtInIndexMirrorURL })
+        else { return }
+        indexes.insert(PluginIndex(url: Self.builtInIndexURL, name: "插件源合集（内置）", entries: []), at: 0)
+        save()
+        Task { await refreshIndexes() }
+    }
+
+    /// Installs and enables the bundled default plugins once. Each id is
+    /// seeded a single time: uninstalling one later does not bring it back.
+    private func seedBundledPlugins() async {
+        var seeded = Set(UserDefaults.standard.stringArray(forKey: Self.bundledSeededKey) ?? [])
+        var changed = false
+        for id in Self.bundledPluginIDs where !seeded.contains(id) {
+            seeded.insert(id)
+            changed = true
+            guard plugin(id) == nil, let data = Self.bundledPluginData(id) else { continue }
+            do {
+                let staged = try await stage(data, origin: .index(index: Self.builtInIndexURL,
+                                                                   url: "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/plugins/\(id).codaplugin"))
+                let installed = try install(staged)
+                approve(installed.id, legacy: Array(installed.manifest.legacy?.keys ?? [:].keys))
+                RunLog.info(.plugin, "已默认安装插件 \(installed.manifest.name.localized)")
+            } catch {
+                Self.log.error("bundled plugin \(id, privacy: .public) seed failed: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+        if changed { UserDefaults.standard.set(Array(seeded), forKey: Self.bundledSeededKey) }
+    }
+
+    private nonisolated static func bundledPluginData(_ id: String) -> Data? {
+        let bundles = [Bundle.main.url(forResource: "Coda_CodaCore", withExtension: "bundle")
+                        .flatMap(Bundle.init(url:)), Bundle.main].compactMap { $0 }
+        for bundle in bundles {
+            if let url = bundle.url(forResource: id, withExtension: "codaplugin", subdirectory: "BundledPlugins")
+                ?? bundle.url(forResource: id, withExtension: "codaplugin"),
+               let data = try? Data(contentsOf: url) {
+                return data
+            }
+        }
+        return nil
     }
 
     func plugin(_ id: String) -> InstalledPlugin? { plugins.first { $0.id == id } }
@@ -632,6 +689,10 @@ final class PluginManager: ObservableObject {
     }
 
     func removeIndex(_ url: String, synced: Bool = false) {
+        // Removing the built-in index sticks: it is not re-seeded next launch.
+        if url == Self.builtInIndexURL || url == Self.builtInIndexMirrorURL {
+            UserDefaults.standard.set(true, forKey: Self.builtInIndexRemovedKey)
+        }
         if !synced { SyncService.shared.recordRemoval(SyncedPlugin.indexID(url), from: .plugins) }
         indexes.removeAll { $0.url == url }
         save()
@@ -640,7 +701,17 @@ final class PluginManager: ObservableObject {
 
     func refreshIndexes() async {
         for index in indexes {
-            guard let url = URL(string: index.url), let fresh = try? await Self.fetchIndex(url) else { continue }
+            guard let url = URL(string: index.url) else { continue }
+            var fresh = try? await Self.fetchIndex(url)
+            // Built-in index: fall back to the mirror when GitHub is slow or
+            // unreachable, keeping the direct URL as the index identity.
+            if fresh == nil, index.url == Self.builtInIndexURL,
+               let mirror = URL(string: Self.builtInIndexMirrorURL),
+               var mirrored = try? await Self.fetchIndex(mirror) {
+                mirrored.url = index.url
+                fresh = mirrored
+            }
+            guard let fresh else { continue }
             if let position = indexes.firstIndex(where: { $0.url == index.url }) { indexes[position] = fresh }
         }
         save()

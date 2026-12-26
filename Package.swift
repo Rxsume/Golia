@@ -55,6 +55,9 @@ let package = Package(
             exclude: ["Resources"],
             resources: [
                 .copy("Features/Home/QishuiModeIcons"),
+                // Default-installed plugins (Apple Music / 网易云音乐 /
+                // 网易云播客 / QQ 音乐), seeded on first launch.
+                .copy("Core/Plugins/BundledPlugins"),
                 // BeatNet, precompiled with `xcrun coremlcompiler compile` from
                 // MeloX's BeatNetBDA.mlpackage (CC BY 4.0, ThirdPartyNotices/BeatNet.md).
                 .copy("Core/Player/AutoMix/BeatNet"),
