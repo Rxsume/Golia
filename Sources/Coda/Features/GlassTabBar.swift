@@ -137,12 +137,14 @@ struct GlassTabBar: View {
     }
 
     private func dragGesture(cellW: CGFloat, count: Int) -> some Gesture {
-        DragGesture(minimumDistance: 8)
+        // 16pt, not 8: on iOS 16 a finger tap easily drifts 8pt and the drag
+        // then cancels the tab Button, so taps seemed to do nothing.
+        DragGesture(minimumDistance: 16)
             .onChanged { value in
                 // Wait for a clear horizontal intent before "lifting" the pill,
                 // so a plain tap slides rather than teleporting to the finger.
                 guard abs(value.translation.width) > abs(value.translation.height), !items.isEmpty else { return }
-                if !isDragging && abs(value.translation.width) < 8 { return }
+                if !isDragging && abs(value.translation.width) < 16 { return }
                 isDragging = true
                 dragX = value.location.x
                 let tab = items[index(for: value.location.x, cellW: cellW, count: count)].tab
@@ -327,8 +329,9 @@ struct IOSMiniPlayerBar: View {
         presentation.isInline ? 30 : 40
     }
 
-    /// 36pt hit area with a `.title3`-sized (20pt) symbol.
-    private let controlSize: CGFloat = 36
+    /// Hit area with a `.title3`-sized (20pt) symbol. The legacy overlay bar
+    /// (pre-iOS 26) gets 44pt: 36pt was hard for a finger to land on iOS 16.
+    private var controlSize: CGFloat { presentation.drawsBackground ? 44 : 36 }
     private let controlIconSize: CGFloat = 20
 
     private var nowPlayingAccessibilityLabel: String {
