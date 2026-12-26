@@ -143,6 +143,12 @@ struct CustomSourcesSection: View {
                 actionLabel("在线导入", systemImage: "link.badge.plus")
             }
             .modifier(AccountActionStyle())
+            NavigationLink {
+                CustomSourceCatalogView()
+            } label: {
+                actionLabel("音源合集", systemImage: "tray.full")
+            }
+            .modifier(AccountActionStyle())
             if presentation.isImporting { ProgressView("正在导入音源…") }
         } header: {
             SettingsPageHeader("自定义源管理")
@@ -355,5 +361,163 @@ struct CustomSourcesPresenter: ViewModifier {
             } message: { source in
                 Text("将删除「\(source.name)」，之后需要重新导入才能使用。")
             }
+    }
+}
+
+/// Built-in 音源合集: the AnhePlayer source catalog
+/// (https://anhe-player.loc.cc/sources/), fetched live with its 4-hourly
+/// availability checks. Tapping 导入 downloads that script into 自定义源管理.
+struct CustomSourceCatalogView: View {
+    struct Entry: Decodable, Identifiable {
+        struct Stats: Decodable { var ok: Int; var tested: Int; var total: Int }
+        var id: String
+        var name: String
+        var category: String?
+        var version: String?
+        var author: String?
+        var description: String?
+        var status: String?
+        var remote: Bool?
+        var sourceUrl: String?
+        var stats: Stats?
+
+        var downloadURL: String {
+            if remote == true, let sourceUrl { return sourceUrl }
+            return "https://anhe-player.loc.cc/sources/\(id).js"
+        }
+        var statusText: String {
+            switch status {
+            case "available": return String(localized: "可用")
+            case "partial": return String(localized: "部分可用")
+            case "unavailable": return String(localized: "不可用")
+            case "network_error": return String(localized: "检测网络异常")
+            default: return String(localized: "未检测")
+            }
+        }
+        var statusColor: Color {
+            switch status {
+            case "available": return .green
+            case "partial": return .orange
+            case "unavailable": return .red
+            default: return .gray
+            }
+        }
+    }
+
+    private struct Document: Decodable {
+        var generatedAt: String?
+        var sources: [Entry]
+    }
+
+    @ObservedObject private var store = CustomSourceStore.shared
+    @State private var entries: [Entry] = []
+    @State private var generatedAt: String?
+    @State private var error: String?
+    @State private var importingID: String?
+
+    var body: some View {
+        Form {
+            if entries.isEmpty, error == nil {
+                Section { HStack { ProgressView(); Text("正在拉取音源合集…") } }
+            }
+            if let error {
+                Section {
+                    Text(error).foregroundStyle(.red)
+                    Button("重试") { Task { await load() } }
+                }
+            }
+            ForEach(grouped, id: \.category) { group in
+                Section(group.category) {
+                    ForEach(group.entries) { entry in row(entry) }
+                }
+            }
+            if let generatedAt {
+                Section {
+                    Text("检测数据更新于 \(generatedAt)，每 4 小时自动检测一次。来源：anhe-player.loc.cc")
+                        .font(Theme.Typography.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .pageFormStyle()
+        .navigationTitle("音源合集")
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
+        .refreshable { await load() }
+        .task { if entries.isEmpty { await load() } }
+    }
+
+    private var grouped: [(category: String, entries: [Entry])] {
+        let order = ["优质", "标准", "一般", "在线"]
+        let groups = Dictionary(grouping: entries) { $0.category ?? "其他" }
+        return groups.keys
+            .sorted { (order.firstIndex(of: $0) ?? order.count) < (order.firstIndex(of: $1) ?? order.count) }
+            .map { (category: $0, entries: groups[$0] ?? []) }
+    }
+
+    private func row(_ entry: Entry) -> some View {
+        HStack(spacing: Theme.Spacing.control) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Circle().fill(entry.statusColor).frame(width: 8, height: 8)
+                    Text(entry.name).lineLimit(1)
+                }
+                Text(detail(entry))
+                    .font(Theme.Typography.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            Spacer()
+            Button(buttonTitle(entry)) { importEntry(entry) }
+                .buttonStyle(.borderless)
+                .disabled(importingID != nil)
+            if importingID == entry.id { ProgressView().controlSize(.small) }
+        }
+    }
+
+    private func detail(_ entry: Entry) -> String {
+        var parts = [entry.statusText]
+        if let stats = entry.stats { parts.append(String(localized: "可用平台 \(stats.ok)/\(stats.tested)")) }
+        if let version = entry.version, !version.isEmpty { parts.append("v\(version)") }
+        if let author = entry.author, !author.isEmpty { parts.append(author) }
+        return parts.joined(separator: " · ")
+    }
+
+    private func buttonTitle(_ entry: Entry) -> String {
+        let installed = store.sources.first { $0.name == String(entry.name.prefix(48)) }
+        guard let installed else { return String(localized: "导入") }
+        return installed.version == (entry.version ?? "") ? String(localized: "已导入") : String(localized: "更新")
+    }
+
+    private func importEntry(_ entry: Entry) {
+        importingID = entry.id
+        Task { @MainActor in
+            defer { importingID = nil }
+            do {
+                let source = try await store.importOnline(entry.downloadURL)
+                ToastCenter.shared.show(String(localized: "已导入「\(source.name)」"))
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
+    }
+
+    private func load() async {
+        do {
+            var request = URLRequest(url: URL(string: "https://anhe-player.loc.cc/sources-status.json")!,
+                                     timeoutInterval: 20)
+            request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+            let (data, response) = try await URLSession.shared.data(for: request)
+            if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                throw CustomSourceStore.ImportError.download(http.statusCode)
+            }
+            let document = try JSONDecoder().decode(Document.self, from: data)
+            entries = document.sources
+            generatedAt = document.generatedAt.map { String($0.prefix(16)).replacingOccurrences(of: "T", with: " ") }
+            error = nil
+        } catch {
+            if entries.isEmpty { self.error = String(localized: "拉取音源合集失败：\(error.localizedDescription)") }
+        }
     }
 }
