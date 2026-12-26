@@ -11,6 +11,9 @@ struct NowPlayingFluidBackground: View {
     let artworkKey: String?
     let colors: ArtworkColors
     let playing: Bool
+    /// Flow frame-rate cap; fullscreen lyrics pass a lower cap so the
+    /// cover-synced backdrop keeps moving without costing full rate.
+    var frameRateCap: Int = 20
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
@@ -35,7 +38,7 @@ struct NowPlayingFluidBackground: View {
         FluidBackgroundSurface(artwork: artwork, artworkKey: artworkKey, colors: colors,
             running: playing && !reduceMotion && allowsAnimation && visibility.isVisible,
             dark: colorScheme == .dark, increasedContrast: contrast == .increased,
-            reduceMotion: reduceMotion)
+            reduceMotion: reduceMotion, frameRateCap: frameRateCap)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
             .ignoresSafeArea()
@@ -50,6 +53,7 @@ private struct FluidBackgroundSurface: PlatformViewRepresentable {
     let dark: Bool
     let increasedContrast: Bool
     let reduceMotion: Bool
+    let frameRateCap: Int
 
     #if os(macOS)
     func makeNSView(context: Context) -> FluidBackgroundNativeView { makeView() }
@@ -67,7 +71,8 @@ private struct FluidBackgroundSurface: PlatformViewRepresentable {
 
     private func update(_ view: FluidBackgroundNativeView) {
         view.update(artwork: artwork, artworkKey: artworkKey, colors: colors, running: running, dark: dark,
-                    increasedContrast: increasedContrast, reduceMotion: reduceMotion)
+                    increasedContrast: increasedContrast, reduceMotion: reduceMotion,
+                    frameRateCap: frameRateCap)
     }
 }
 
@@ -578,6 +583,7 @@ final class FluidBackgroundNativeView: PlatformView {
     private var running = false
     private var needsFrame = false
     private var reducedMotion = false
+    private var frameRateCap = 20
     private var motion = FluidBackgroundMotion()
     private var bandScratch = [Double](repeating: 0, count: FluidBackgroundMotion.bandCount)
     private var artworkID: ObjectIdentifier?
@@ -657,9 +663,16 @@ final class FluidBackgroundNativeView: PlatformView {
     #endif
 
     func update(artwork: PlatformImage?, artworkKey: String? = nil, colors: ArtworkColors, running: Bool,
-                dark: Bool, increasedContrast: Bool, reduceMotion: Bool) {
+                dark: Bool, increasedContrast: Bool, reduceMotion: Bool, frameRateCap: Int = 20) {
         let redraw = self.running != running || self.increasedContrast != increasedContrast
             || self.reducedMotion != reduceMotion || (reduceMotion && targetDark != (dark ? 1 : 0))
+        if self.frameRateCap != frameRateCap {
+            self.frameRateCap = frameRateCap
+            // Recreate the display link at the new rate.
+            link?.invalidate()
+            link = nil
+            lastTime = nil
+        }
         self.running = running
         self.reducedMotion = reduceMotion
         self.increasedContrast = increasedContrast
@@ -754,8 +767,9 @@ final class FluidBackgroundNativeView: PlatformView {
         }
         guard link == nil else { return }
         // 20fps is indistinguishable for this slow flow and a third cheaper
-        // than 30; saving power / a hot device drops to 12.
-        let framesPerSecond = PowerSaving.shouldReduceWork ? 12 : 20
+        // than 30; fullscreen lyrics cap lower, saving power / a hot device
+        // drops to 8.
+        let framesPerSecond = PowerSaving.shouldReduceWork ? 8 : frameRateCap
         #if os(macOS)
         let display = displayLink(target: target, selector: #selector(FluidBackgroundLinkTarget.step(_:)))
         display.preferredFrameRateRange = CAFrameRateRange(minimum: 10, maximum: 20,

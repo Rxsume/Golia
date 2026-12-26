@@ -52,10 +52,9 @@ struct FlowingLightLyricsView: View {
                 if let index, lyrics.lines.indices.contains(index) {
                     lineView(index: index, time: time, width: geo.size.width)
                         .id(lyrics.lines[index].id)
-                        .transition(.asymmetric(
-                            insertion: .opacity.combined(with: .scale(scale: 0.94)).combined(with: .offset(y: 18)),
-                            removal: .opacity.combined(with: .scale(scale: 1.05)).combined(with: .offset(y: -18))
-                        ))
+                        // Opacity only: scaling/offsetting the whole line
+                        // re-rasterized every word on each line change.
+                        .transition(.opacity)
                 } else {
                     Text("等待音乐")
                         .font(.system(size: 20, weight: .medium))
@@ -269,32 +268,26 @@ private struct FlowingLightWord: View, Equatable {
         Text(word.text)
             .font(.system(size: fontSize, weight: .bold))
             .foregroundStyle(.white)
-            // One shadow only, and none while waiting: stacked large-radius
-            // shadows plus a blur per word were the main offscreen-pass cost.
-            .shadow(color: glowColor, radius: glowRadius)
+            // Glow as a radial-gradient layer behind the glyph instead of a
+            // shadow: shadows re-rasterize offscreen on every animation
+            // frame, a gradient layer is composited by the GPU.
+            .background {
+                if state != .waiting {
+                    Circle()
+                        .fill(RadialGradient(
+                            colors: [Color(red: 1.0, green: 0.72, blue: 0.28)
+                                        .opacity(state == .active ? 0.55 : 0.18),
+                                     .clear],
+                            center: .center, startRadius: 0,
+                            endRadius: fontSize * (state == .active ? 1.1 : 0.8)))
+                        .frame(width: fontSize * 2.2, height: fontSize * 2.2)
+                }
+            }
             .opacity(opacity)
             .scaleEffect(scale)
             .rotationEffect(.degrees(rotation))
             .offset(x: reduceMotion ? 0 : pose.offsetX * 0.35, y: offsetY)
             .animation(animation, value: state)
-    }
-
-    private var glowColor: Color {
-        // Warm gold, matching the festive icon; the sung word flares, the
-        // passed words keep a faint afterglow.
-        switch state {
-        case .waiting: return .clear
-        case .active: return Color(red: 1.0, green: 0.72, blue: 0.28).opacity(0.9)
-        case .passed: return Color(red: 1.0, green: 0.72, blue: 0.28).opacity(0.35)
-        }
-    }
-
-    private var glowRadius: CGFloat {
-        switch state {
-        case .waiting: return 0
-        case .active: return 18
-        case .passed: return 6
-        }
     }
 
     private var opacity: Double {
@@ -334,9 +327,9 @@ private struct FlowingLightWord: View, Equatable {
     private var animation: Animation? {
         if reduceMotion { return nil }
         switch state {
-        case .waiting: return .easeOut(duration: 0.2)
-        case .active: return .spring(response: 0.38, dampingFraction: 0.72)
-        case .passed: return .spring(response: 0.55, dampingFraction: 0.85)
+        case .waiting: return .easeOut(duration: 0.15)
+        case .active: return .easeOut(duration: 0.22)
+        case .passed: return .easeOut(duration: 0.3)
         }
     }
 }

@@ -78,7 +78,7 @@ struct LibraryView: View {
                     .padding(.top, Theme.Spacing.component)
                 LibraryDashboard(
                     onRecents: { openPhoneShortcut(.recents, requiresLogin: false) },
-                    onRanking: { openPhoneShortcut(.playRanking) },
+                    onRanking: { openPhoneShortcut(.playRanking, requiresLogin: false) },
                     onSync: { openDestination(.settings(.sync)) },
                     onReport: { openPhoneShortcut(.listeningReport, requiresLogin: false) },
                     onSettingsPage: { openDestination(.settings($0)) }

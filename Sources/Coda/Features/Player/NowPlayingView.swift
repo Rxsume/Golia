@@ -213,8 +213,7 @@ struct NowPlayingView: View {
         #if os(iOS)
         let immersive = showsMotionCover(size: size)
         // Fullscreen flowing lyrics (controls auto-hidden): the backdrop
-        // holds a still frame instead of flowing, the single biggest
-        // heat/battery saving on this page.
+        // keeps flowing in sync with the cover, at a lower frame rate.
         let fullscreenFlowingLyrics = usesPortraitLayout(size: size) && showsFlowingLightLyrics
             && portraitControlsCollapsed && iPadPanel == .lyrics && playlistTrack == nil
         #else
@@ -224,7 +223,8 @@ struct NowPlayingView: View {
         // The flowing background rests while the motion cover hides it.
         return NowPlayingFluidBackground(artwork: artworkImage, artworkKey: player.currentTrack?.album.picUrl,
                                          colors: colors,
-                                         playing: player.isPlaying && !immersive && !fullscreenFlowingLyrics)
+                                         playing: player.isPlaying && !immersive,
+                                         frameRateCap: fullscreenFlowingLyrics ? 12 : 20)
             .environment(\.colorScheme, backgroundColorScheme)
             #if os(iOS)
             .overlay {
@@ -308,6 +308,11 @@ struct NowPlayingView: View {
                                                  metrics: ControlMetrics? = nil,
                                                  @ViewBuilder utility: () -> Utility) -> some View {
         let metrics = metrics ?? ControlMetrics(width: width)
+        #if os(iOS)
+        let scrubberVisible = !animated || !portraitControlsCollapsed
+        #else
+        let scrubberVisible = true
+        #endif
         // No volume row: the progress bar sits where the volume slider was,
         // below the transport controls.
         return VStack(spacing: 0) {
@@ -317,7 +322,7 @@ struct NowPlayingView: View {
             Color.clear.frame(height: metrics.transportGap)
             controlLayer(animated: animated, offset: 148, showDelay: 0.075, hideDelay: 0.025) {
                 NowPlayingScrubber(showsRemainingTime: true, rowHeight: metrics.progressHeight,
-                                   trackHeight: metrics.trackHeight)
+                                   trackHeight: metrics.trackHeight, isVisible: scrubberVisible)
             }
             Color.clear.frame(height: metrics.utilityGap)
             controlLayer(animated: animated, offset: 128, showDelay: 0.10, hideDelay: 0) {
@@ -1936,6 +1941,9 @@ struct NowPlayingScrubber: View {
     var tint: Color = .white
     var showsQualityControl = true
     var alignsWithTrackSummary = false
+    /// False while the controls are auto-hidden: the refresh task stops
+    /// instead of re-rendering an invisible scrubber up to 30 times a second.
+    var isVisible = true
     @EnvironmentObject private var player: PlayerService
     @ObservedObject private var clock = PlayerService.shared.clock
     @ObservedObject private var windowVisibility = MainWindowVisibility.shared
@@ -1951,7 +1959,7 @@ struct NowPlayingScrubber: View {
     @State private var qualityBadgeFrame: CGRect = .null
 
     private var updatesContinuously: Bool {
-        player.isPlaying && !player.isBuffering && !isDragging
+        isVisible && player.isPlaying && !player.isBuffering && !isDragging
             && windowVisibility.isVisible && scenePhase != .background
     }
 

@@ -506,6 +506,8 @@ struct AccountDetailsView: View {
     @State private var records: [PlayRecordItem] = []
     @State private var isLoadingRecords = false
     @State private var recordError: String?
+    /// Where the ranking came from: a platform name, or the local log.
+    @State private var rankingSource: String?
     @State private var detail: ProfileStatistics?
     @State private var detailFailed = false
 
@@ -515,7 +517,9 @@ struct AccountDetailsView: View {
 
     var body: some View {
         Group {
-            if rankingOnly ? account.profile != nil : aggregate.hasLibrary {
+            // The ranking page always opens: a signed-in platform with a
+            // ranking API serves it, otherwise the local listening log does.
+            if rankingOnly || aggregate.hasLibrary {
                 ProfileDetailPage(artworkBackdropURL: rankingOnly ? account.profile?.avatarUrl : libraryEntries.first?.avatarURL,
                                   usesArtworkBackdrop: true) {
                     if !rankingOnly {
@@ -524,8 +528,15 @@ struct AccountDetailsView: View {
                             .padding(.top, Theme.Spacing.component)
                             .accessibilityIdentifier("accountPageHeader")
                     }
-                    if rankingOnly, account.provider.supports(.playRanking) {
+                    if rankingOnly {
                         rankingHeader.padding(.horizontal, layout.contentInset)
+                        if let rankingSource {
+                            Text(rankingSource)
+                                .font(Theme.Typography.caption)
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, layout.contentInset)
+                        }
                         rankingSongs
                     }
                     if !rankingOnly {
@@ -757,16 +768,20 @@ struct AccountDetailsView: View {
                                   startAt: track, context: .recents)
     }
 
+    /// Signed-in platforms that expose a play-ranking API, active one first.
+    private var rankingProviders: [MusicProvider] {
+        let supported = aggregate.providers.filter { $0.supports(.playRanking) }
+        guard supported.contains(account.provider) else { return supported }
+        return [account.provider] + supported.filter { $0 != account.provider }
+    }
+
     @MainActor
     private func loadRecords(force: Bool = true) async {
-        guard account.provider.supports(.playRanking), account.isLoggedIn, let uid = account.profile?.userId else {
-            isLoadingRecords = false
-            return
-        }
         let requestedWeek = week
         let period = rankPeriod
         let binding = MusicProviderContext.shared.authenticationKey
-        let key = "\(binding ?? "guest"):\(uid):\(week):\(period)"
+        let providers = rankingProviders
+        let key = "\(binding ?? "guest"):\(providers.map(\.rawValue).joined(separator: ",")):\(week):\(period)"
         guard let ticket = recordsRefresh.begin(key: "\(key):\(SidebarResources.playbackRevision):\(statisticsRevision)", lifetime: 300, force: force) else { return }
         if displayedRecordsKey != key { records = []; displayedRecordsKey = key }
         recordError = nil
@@ -776,19 +791,42 @@ struct AccountDetailsView: View {
             if recordsRefresh.isCurrent(ticket) { isLoadingRecords = false }
             recordsRefresh.finish(ticket, success: success)
         }
-        do {
-            let ranking = ownRankingPeriods
-            let fetched = try await (ranking != nil ? ranking!.listeningRank(period: period)
-                : MusicLibrary.playRecords(uid: uid, week: requestedWeek))
-            guard recordsRefresh.accepts(ticket), MusicProviderContext.shared.authenticationKey == binding, week == requestedWeek, rankPeriod == period else { return }
-            records = fetched
-            success = true
-            isLoadingRecords = false
-        } catch {
-            guard recordsRefresh.accepts(ticket), MusicProviderContext.shared.authenticationKey == binding, week == requestedWeek, rankPeriod == period else { return }
-            recordError = "听歌排行加载失败，请重试"
-            isLoadingRecords = false
+        // Ask each signed-in platform with a ranking API in turn; the first
+        // answer wins. A platform whose plugin has no getPlayRanking is
+        // simply not in the list.
+        for provider in providers {
+            do {
+                let uid = aggregate.userID(of: provider).flatMap(Int.init) ?? 0
+                let fetched: [PlayRecordItem]
+                if provider == account.provider, let ranking = ownRankingPeriods {
+                    fetched = try await ranking.listeningRank(period: period)
+                } else {
+                    fetched = try await MusicProviderContext.scope(provider) {
+                        try await MusicLibrary.playRecords(uid: uid, week: requestedWeek)
+                    }
+                }
+                guard recordsRefresh.accepts(ticket), week == requestedWeek, rankPeriod == period else { return }
+                records = fetched
+                rankingSource = String(localized: "数据来源：\(provider.name)")
+                success = true
+                isLoadingRecords = false
+                return
+            } catch {
+                continue
+            }
         }
+        // No platform ranking API: rank this device's own listening log.
+        let log = ListeningLog.shared
+        await log.load()
+        guard recordsRefresh.accepts(ticket), week == requestedWeek, rankPeriod == period else { return }
+        let report = ListeningReport(events: log.events, tracks: log.tracks,
+                                     period: requestedWeek ? .week : .all, offset: 0)
+        records = report.songs.map { PlayRecordItem(song: $0.track, playCount: $0.plays) }
+        rankingSource = providers.isEmpty
+            ? String(localized: "数据来源：本机听歌记录（当前平台未提供排行接口）")
+            : String(localized: "数据来源：本机听歌记录（平台排行接口暂不可用）")
+        success = true
+        isLoadingRecords = false
     }
 }
 
