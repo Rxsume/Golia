@@ -79,6 +79,52 @@ final class CustomSourceStore: ObservableObject {
            let stored = try? JSONDecoder().decode([CustomSource].self, from: data) {
             sources = Self.enabledFirst(stored)
         }
+        seedBundledSources()
+    }
+
+    /// Custom sources bundled with the app, seeded enabled into 自定义源管理
+    /// once each; deleting one does not bring it back, and a source the user
+    /// already imported under the same name is left untouched.
+    private static let bundledSources: [(file: String, url: String?)] = [
+        ("dujia-v9", nil),
+        ("afb46d0a8a", "https://anhe-player.loc.cc/sources/afb46d0a8a.js"),
+        ("5014830ea8", "https://anhe-player.loc.cc/sources/5014830ea8.js"),
+        ("190d29b415", "https://anhe-player.loc.cc/sources/190d29b415.js"),
+        ("c972da8450", "https://anhe-player.loc.cc/sources/c972da8450.js"),
+        ("acefbc2aa8", "https://anhe-player.loc.cc/sources/acefbc2aa8.js"),
+        ("80d7bb737c", "https://anhe-player.loc.cc/sources/80d7bb737c.js"),
+        ("6b25af84a5", "https://anhe-player.loc.cc/sources/6b25af84a5.js"),
+    ]
+    private static let bundledSeededKey = "customSources.bundledSeeded"
+
+    private func seedBundledSources() {
+        var seeded = Set(UserDefaults.standard.stringArray(forKey: Self.bundledSeededKey) ?? [])
+        var changed = false
+        for bundled in Self.bundledSources where !seeded.contains(bundled.file) {
+            seeded.insert(bundled.file)
+            changed = true
+            guard let data = Self.bundledSourceData(bundled.file),
+                  let text = String(data: data, encoding: .utf8) else { continue }
+            let name = Self.header(of: text)["name"] ?? bundled.file
+            guard !sources.contains(where: { $0.name == String(name.prefix(48)) }) else { continue }
+            if let source = try? upsert(script: text, fallbackName: bundled.file, sourceURL: bundled.url) {
+                RunLog.info(.source, "已内置音源 \(source.name) \(source.version)")
+            }
+        }
+        if changed { UserDefaults.standard.set(Array(seeded), forKey: Self.bundledSeededKey) }
+    }
+
+    private nonisolated static func bundledSourceData(_ file: String) -> Data? {
+        let bundles = [Bundle.main.url(forResource: "Coda_CodaCore", withExtension: "bundle")
+                        .flatMap(Bundle.init(url:)), Bundle.main].compactMap { $0 }
+        for bundle in bundles {
+            if let url = bundle.url(forResource: file, withExtension: "js", subdirectory: "BundledSources")
+                ?? bundle.url(forResource: file, withExtension: "js"),
+               let data = try? Data(contentsOf: url) {
+                return data
+            }
+        }
+        return nil
     }
 
     /// Enabled sources first, each group keeping its relative order.

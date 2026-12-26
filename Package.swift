@@ -58,6 +58,8 @@ let package = Package(
                 // Default-installed plugins (Apple Music / 网易云音乐 /
                 // 网易云播客 / QQ 音乐), seeded on first launch.
                 .copy("Core/Plugins/BundledPlugins"),
+                // Default custom sources seeded into 自定义源管理.
+                .copy("Core/Player/AudioSources/CustomSource/BundledSources"),
                 // BeatNet, precompiled with `xcrun coremlcompiler compile` from
                 // MeloX's BeatNetBDA.mlpackage (CC BY 4.0, ThirdPartyNotices/BeatNet.md).
                 .copy("Core/Player/AutoMix/BeatNet"),
