@@ -1211,7 +1211,11 @@ final class PlayerService: ObservableObject {
             return .milliseconds(500)
         }
         #endif
-        return showsLyrics ? .milliseconds(33) : .milliseconds(200)
+        // Flowing-light lyrics refresh at word boundaries on their own, so
+        // the clock only needs to keep the cursor in sync; the scrolling
+        // karaoke column still gets 33ms.
+        let flowingLyrics = UserDefaults.standard.object(forKey: "player.flowingLightLyrics") as? Bool ?? true
+        return showsLyrics ? .milliseconds(flowingLyrics ? 100 : 33) : .milliseconds(200)
     }
 
     private func syncSpectrumSamplingEnabled() {

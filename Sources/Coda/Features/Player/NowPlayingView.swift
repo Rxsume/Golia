@@ -228,13 +228,11 @@ struct NowPlayingView: View {
             .environment(\.colorScheme, backgroundColorScheme)
             #if os(iOS)
             .overlay {
-                if let cover = motionCover.cover, usesPortraitLayout(size: size) {
-                    // Mounted but paused behind the lyrics, so returning to the
-                    // artwork shows a frame at once.
-                    NowPlayingMotionCover(cover: cover, playing: immersive && player.isPlaying && player.showNowPlaying,
+                // Only mounted on the artwork page: a paused fullscreen video
+                // layer behind the lyrics still cost compositing every frame.
+                if let cover = motionCover.cover, immersive {
+                    NowPlayingMotionCover(cover: cover, playing: player.isPlaying && player.showNowPlaying,
                                           onReady: { motionCover.markReady(cover) })
-                        .opacity(immersive ? 1 : 0)
-                        .animation(.easeInOut(duration: 0.45), value: immersive)
                         .id(cover.url)
                         .transition(.opacity)
                 }

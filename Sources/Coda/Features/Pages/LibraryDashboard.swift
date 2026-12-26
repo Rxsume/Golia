@@ -22,14 +22,17 @@ struct LibraryDashboard: View {
     // MARK: - 四个圆形入口
 
     private var shortcutRow: some View {
+        // Four equal columns so circles and labels line up regardless of
+        // label width or the sleep-timer menu's own sizing.
         HStack(alignment: .top, spacing: 0) {
             shortcut(icon: "clock.fill", title: String(localized: "最近播放"), action: onRecents)
-            Spacer(minLength: 8)
+                .frame(maxWidth: .infinity)
             shortcut(icon: "chart.bar.fill", title: String(localized: "听歌排行"), action: onRanking)
-            Spacer(minLength: 8)
+                .frame(maxWidth: .infinity)
             SleepTimerShortcut()
-            Spacer(minLength: 8)
+                .frame(maxWidth: .infinity)
             shortcut(icon: "arrow.triangle.2.circlepath", title: String(localized: "账号同步"), action: onSync)
+                .frame(maxWidth: .infinity)
         }
     }
 
@@ -81,7 +84,9 @@ private struct DashboardShortcutLabel: View {
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(highlighted ? Theme.accent : .primary)
                 .lineLimit(1)
+                .frame(height: 20)
         }
+        .frame(maxWidth: .infinity)
         .contentShape(Rectangle())
     }
 }

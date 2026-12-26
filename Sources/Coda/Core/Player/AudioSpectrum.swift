@@ -492,7 +492,12 @@ private final class SpectrumStore: @unchecked Sendable {
             frame += count
             if ringFill == n {
                 if AudioSpectrum.isSamplingEnabled {
-                    let hopMultiplier = sampleRate > 60_000 ? max(1, Int((sampleRate / 48_000).rounded())) : 1
+                    // Analyze every 4th hop (~21 FFTs/s at 44.1kHz instead of
+                    // 86): the background and bars render at 20fps at most,
+                    // so faster analysis only burned CPU and heated the phone.
+                    // blockFrames grows with the hop count, keeping the
+                    // smoothing time constants unchanged.
+                    let hopMultiplier = 4 * (sampleRate > 60_000 ? max(1, Int((sampleRate / 48_000).rounded())) : 1)
                     hopCounter += 1
                     if hopCounter >= hopMultiplier {
                         analyze(blockFrames: (n / 2) * hopCounter)

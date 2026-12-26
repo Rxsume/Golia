@@ -29,9 +29,6 @@ struct AboutSections: View {
                 AboutLinkRow(title: "GitHub 仓库", systemImage: "chevron.left.forwardslash.chevron.right",
                              detail: info.repository, url: url)
             }
-            if let url = info.communityURL {
-                AboutLinkRow(title: "交流群", systemImage: "bubble.left.and.bubble.right", detail: "Telegram", url: url)
-            }
             if let url = info.issuesURL {
                 AboutLinkRow(title: "问题反馈", systemImage: "exclamationmark.bubble", detail: nil, url: url)
             }
@@ -55,7 +52,7 @@ struct AboutSections: View {
         } header: {
             SettingsPageHeader("关于")
         } footer: {
-            Text("Coda 是开源的第三方音乐播放器，以 GNU AGPL v3.0 发布，使用并参考了多个开源项目。内容版权归原权利人所有。")
+            Text("Golia 是开源的第三方音乐播放器（基于 Coda），以 GNU AGPL v3.0 发布，使用并参考了多个开源项目。内容版权归原权利人所有。")
         }
     }
 }
