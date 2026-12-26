@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: ios-ipa-${{ github.ref }}
@@ -53,3 +53,20 @@ jobs:
           name: Golia-iOS-${{ env.VERSION }}-unsigned
           path: dist/*.ipa
           if-no-files-found: error
+
+      # The in-app updater checks GitHub Releases of Rxsume/Golia, so every
+      # build publishes (or refreshes) its release with the IPA attached.
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v$VERSION"
+          NOTES="$(awk -v v="## $VERSION " 'index($0, v) == 1 {found=1; next} found && /^## / {exit} found' CHANGELOG.md)"
+          [ -n "$NOTES" ] || NOTES="Golia $VERSION"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "dist/Golia-iOS-$VERSION.ipa" --clobber
+            gh release edit "$TAG" --title "Golia $VERSION" --notes "$NOTES" --latest
+          else
+            gh release create "$TAG" "dist/Golia-iOS-$VERSION.ipa" \
+              --target "$GITHUB_SHA" --title "Golia $VERSION" --notes "$NOTES" --latest
+          fi

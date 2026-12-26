@@ -5,7 +5,7 @@ import Foundation
 enum ReleaseChecker {
     enum UpdateError: LocalizedError {
         case noRelease
-        var errorDescription: String? { "Coda 暂无已发布版本，请稍后再检查更新。" }
+        var errorDescription: String? { "暂时查不到新版本（网络或 GitHub 限流），请稍后再检查更新。" }
     }
 
     struct Release {
@@ -21,11 +21,46 @@ enum ReleaseChecker {
     }
 
     static func latest() async throws -> Release {
-        var request = URLRequest(url: URL(string: "https://api.github.com/repos/\(CodaIdentity.releaseRepository)/releases/latest")!)
-        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        do {
+            var request = URLRequest(url: URL(string: "https://api.github.com/repos/\(CodaIdentity.releaseRepository)/releases/latest")!)
+            request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+            request.timeoutInterval = 15
+            let (data, response) = try await URLSession.shared.data(for: request)
+            return try parseLatest(data: data, response: response)
+        } catch {
+            // The unauthenticated API rate-limits shared IPs (403), which
+            // surfaced as NSURLError -1011. The releases Atom feed is not
+            // rate-limited the same way; derive the IPA asset URL from the tag.
+            return try await latestFromFeed()
+        }
+    }
+
+    private static func latestFromFeed() async throws -> Release {
+        var request = URLRequest(url: URL(string: "https://github.com/\(CodaIdentity.releaseRepository)/releases.atom")!)
         request.timeoutInterval = 15
         let (data, response) = try await URLSession.shared.data(for: request)
-        return try parseLatest(data: data, response: response)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+              let text = String(data: data, encoding: .utf8),
+              let tag = firstTag(in: text)
+        else { throw UpdateError.noRelease }
+        let version = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
+        let base = "https://github.com/\(CodaIdentity.releaseRepository)/releases"
+        return Release(version: version,
+                       url: URL(string: "\(base)/tag/\(tag)")!,
+                       ipaURL: URL(string: "\(base)/download/\(tag)/Golia-iOS-\(version).ipa"))
+    }
+
+    /// First `<id>tag:github.com,2008:Repository/…/vX.Y.Z</id>` in the feed.
+    private static func firstTag(in feed: String) -> String? {
+        for line in feed.split(separator: "\n") where line.contains("Repository/") && line.contains("</id>") {
+            let parts = line.split(separator: "/")
+            if let last = parts.last {
+                let tag = last.replacingOccurrences(of: "</id>", with: "")
+                    .trimmingCharacters(in: .whitespaces)
+                if !tag.isEmpty { return tag }
+            }
+        }
+        return nil
     }
 
     static func parseLatest(data: Data, response: URLResponse) throws -> Release {
