@@ -1,120 +1,71 @@
-# Project Skills
+# 项目工作约定
 
-本仓库的项目规则按 skill 组织。这里放整个项目统一的开发规范和 skill 索引，细节在各 skill 里。
+## iOS 16 点击命中（标题无法点击的反复问题）
 
-使用方式：
+- 根因：`ScenePreservingScrollView` 横向滚动在 iOS 16 上为修复手指接触半径问题（`fingerTouchClearance`）会把滚动视图上下各撑大 44pt，再用负 padding 抵消布局。撑大的区域覆盖其上方的兄弟视图（分区标题“xx >”、搜索框等），且滚动视图后绘制、层级更高，会吞掉这些区域的点击，表现为标题点不开二级页面。iOS 17+ 不撑大，因此只在低版本复现。
+- 规则：紧挨在横向货架（`HorizontalPagingScrollView`、`HomeCoverShelf`、`ProfileDetailCoverShelf`、`Shelf`、`MusicTrackPanel(scrollsHorizontally: true)`、关键词胶囊等）上方的可点击视图必须使用 `.aboveHorizontalScroller()`（即 `zIndex(1)`），让它在同一栈里位于货架之上。`SectionHeader`、`AggregateSectionHeader`、`PlatformSectionHeader` 已在自身 body 内应用；新增自定义标题、按钮或输入框放在横向货架上方时需自行加上。
+- 不要用 `contentShape` 限制滚动视图的命中区域来修：在 iOS 16 上会让滚动视图吞掉自身行/卡片的点击（已实测）。也不要删掉或缩小 `fingerTouchClearance`，否则货架卡片靠边的手指点击会再次失效（0.1.2 修复的问题）。
+- 修改涉及横向货架、分区标题或其上方控件后，需在 iOS 16.4 模拟器上验证：点标题能进入二级页面，货架内的行/卡片仍可点击。模拟器无法复现手指接触半径，靠边点击需由用户在 iPadOS 16 真机确认。
 
-1. 如果需要的话，先根据任务选择最相关的 skill。
-2. 读取对应 `skills/<skill-name>/SKILL.md`。
-3. 按 skill 中的触发条件和执行规则完成工作。
-4. 如果多个 skill 同时相关，可以组合使用，但只加载当前任务真正需要的内容。不需要 skill 的任务不要读它们。
+## iOS 16 图标按钮手指点不中（只有 Apple Pencil 能点的反复问题）
 
-改代码的任务（文档、文案、简单修复和发版准备除外）按 `development-workflow` 走到交付：每次修改都自检；一个 PR 或完整功能做完时（不是每次提交或修改）派独立子代理审查，逐条核实再修复。算不算简单修复，读这个 skill 的“什么时候审查”一节判断（碰了时序、持久化、平台接口、依赖版本、凭据、热路径的都不算），拿不准就走完整流程。
+- 根因：iOS 26 以下 `compatGlass` 走 `LegacyGlassBackground`，该背景带 `allowsHitTesting(false)`；按钮样式 `.plain` / `.pressable` 又只以标签的不透明像素作为命中区域。于是玻璃圆/胶囊里只剩图标笔画可点，空白处不响应。Apple Pencil 落点精确能点中笔画；手指按接触半径判定，会被旁边实心背景的大控件（如“播放”胶囊）抢走，表现为手指点不开、Pencil 能点。iOS 26 原生 `glassEffect` 可命中，因此只在低版本复现。
+- 规则：凡是标签为“图标 + `.frame` + `compatGlass` / 透明背景”的 `Button`、`Menu` 标签，必须在 frame 与背景之后加 `.contentShape(形状)`，形状与可见外形一致（圆形按钮用 `Circle()`，方形点击区用 `Rectangle()`）。macOS 分支已有 `.contentShape(Rectangle())` 的保持不变；iOS 分支不要遗漏。只有 `.frame` 没有不透明背景的纯图标按钮（如 44pt 的行内暂停/取消）同样要加 `.contentShape(Rectangle())`。
+- 已修复示例：`PlaylistMoreLabel`、`HistorySourceMenu`（`PlaylistDetailHero.swift`），下载任务行的控制按钮（`DownloadedMusicView.swift`），添加到歌单面板的“新建歌单”按钮（`NowPlayingAddToPlaylistColumn.swift`）；`PlaylistPrimaryActions` 的收藏按钮与 `DownloadTasksButton(compact:)` 原本就有。
+- 另一种同样表现的原因：小按钮紧贴在带 `DragGesture(minimumDistance: 0)` 的控件（如进度条 `PlayerSlider`）旁边。iPad 手指接触半径约 30pt，会伸进相邻手势区域，iOS 16 把触摸交给那个手势视图，按钮收不到点击。这种情况加 `contentShape` 无效；做法是在两者共同的父视图上加 `simultaneousGesture(SpatialTapGesture())`，按点击位置是否落在按钮实际绘制的外形内（测量出的 frame，与显示面积一致，不额外放宽）转发同一动作，且该父视图不能在按钮自身的命中路径上（否则 Pencil 点击会触发两次）。示例：播放页音质按钮（`NowPlayingScrubber` 与 `NowPlayingQualityControl.open`）。
+- 模拟器鼠标点击是精确点，无法复现此问题；新增或修改这类按钮后，需由用户在 iPadOS 16 真机用手指确认。
 
-## 开发规范
+## 真机自动化检查与测试
 
-### 目录
+- 默认不要唤起 iPhone / iPad 上显示“Automation Running”的自动化测试，包括 XCUITest、测试 Runner 和通过 `xcodebuild test` / `test-without-building` 启动的真机测试。
+- 只有用户明确要求自行检查、测试或运行自动化时，才启动上述真机自动化；普通修复请求不视为自动化测试授权。
+- 构建、打包和覆盖安装仍按下方真机部署约定执行；安装后不启动应用，不启动自动化测试 Runner。
+- 每次真机检查或测试结束后，必须清理本次创建的检查会话、测试 Runner、本机辅助脚本和设备端检查高亮；成功、失败、超时、中断或用户要求停止时都必须执行，优先用 `finally` 保证清理。
+- 使用 Accessibility Inspector / `pymobiledevice3` 辅助功能检查后，不能仅隐藏绿色框或关闭本机连接。设备支持时，应关闭应用监听与事件监听，执行 `deviceInspectorShowVisuals: false`、`deviceEnableHighlight: false`、`deviceInspectorEnable: false` 和 `devicePerformFinalCleanup`；等待设备响应确认后再断开连接，避免旋转屏幕后绿色框重新出现。
+- 清理时只恢复本次检查产生的状态，不使用重置全部辅助功能设置代替会话清理，不更改用户原有辅助功能偏好。检查清理结果，明确说明已完成的清理及未验证项；未经旋转验证，不声称已确认旋转后不会复现。
+- 用户说“测试交给我”时，立即停止自动化测试及其准备工作，清理已建立的检查会话；后续仅按授权构建、覆盖安装，不再启动应用、测试 Runner 或辅助功能检查。
 
-- **一个功能的代码放在一起。** 先按功能分，再按代码种类（界面、状态、数据读取）分：一个功能的文件放进它自己的一处，它之外只留几个接入点。删掉那一处和那几个接入点，功能就删干净了。例子：`src/components/login/`、`src/components/app/home/explore/`。
-- 先平铺，目录难以一眼看完（大约 15 个文件以上）才加子目录，不提前建空目录。
-- 只服务一个变体（一个平台、一种后端、一种设备）的代码放在那个变体那里，两个功能都用到才挪去共用的地方。平台的目录名就是 `src/services/onlineMusic/providerRegistry.ts` 里登记的 id：`src/services/onlineMusic/<id>/`、主进程的 `electron/<id>/`。
-- 语言或工具按路径找到的文件（测试的收集范围、`import.meta.glob`、检查脚本扫的目录）留在原处。
-- 新加的代码和正在整理的模块按这几条放，不这样放要写明原因；没人在动的旧代码留在原处，怎么挪见 `file-modularization`。
-- 入口文件只做组装。`src/App.tsx` 已经远超大小警戒值，新行为放进相邻的 `components/app/*`、hooks、stores、services。各类文件的大小警戒值和挪文件的做法见 `file-modularization`。
+## 修改后的 Mac 部署
 
-### 模块边界
+- 本机开发部署使用 `bash Scripts/deploy-mac-dev.sh debug`；使用固定的 Apple Development 证书签名，不得对安装副本使用 ad-hoc（`codesign --sign -`）签名，以免每次构建改变钥匙串授权身份。多证书时通过 `CODA_DEV_SIGN_IDENTITY` 指定；证书不可用时保留原安装并报告，不降级为临时签名。
+- 每次完成影响 Mac 客户端的代码修改后，默认构建、打包并覆盖替换 `/Applications/Coda Dev.app`，无需再次询问；不得仅交付构建目录中的应用。用户当次另有要求时，以用户要求为准。
+- 保留开发版应用标识 `wow.caicai.coda.dev`、应用名称 `Coda Dev` 及现有用户数据，不卸载应用、不清除偏好或资料目录，不覆盖正式版。
+- 必须在构建成功后执行替换。打包产物若使用正式版标识，应仅在部署副本中改为开发版标识与名称，重新签名并验证，不为本机部署修改项目默认配置。
+- 替换前检查开发版是否正在运行；若正在运行，先正常退出，替换成功后重新打开开发版，使本次修改生效；若原本未运行则不自动启动。
+- 检查安装后的应用标识、签名及可执行文件是否与本次构建一致，明确报告替换结果；构建或替换失败时保留已有应用并说明原因。
 
-- **依赖方向**：`stores`、`utils`、`types`、`services` 不在运行时依赖 `components`；`utils` 也不依赖 `hooks`、`stores`；`types` 不依赖任何实现；`components`、`hooks`、`stores` 不直接用平台的 `*Provider.ts`、`*Transport.ts`。检查规则是 `dev/dedicatus/rules.mjs` 的 `BOUNDARY_RULES`（Dedicatus，`npm run dedicatus`，CI 上也跑）；现有的违规和循环依赖记在 `dev/dedicatus/baseline.json`，只减不增：修好一条就 `npm run dedicatus -- --prune` 删掉，不往里加新的。
-- **在线歌曲只走 omni。** 搜索、播放、歌词、歌单、账户都调 `src/services/onlineMusic/omni.ts`；只有各平台的 `<id>Provider.ts` 和 `<id>Transport.ts` 碰平台的原始接口（网易云没有 Transport，请求在 `src/services/onlineMusic/netease/netease.ts`）。omni 缺一项能力时，在 `src/types/onlineMusic.ts` 和 `omni.ts` 加上，再在各平台实现，不另开旁路。细则见 `online-song-omni-routing`。
-- **一个平台的规则留在那个平台的目录里。** 只是看着像的不要合并成共用规则。平台目录外每个文件提到平台名的次数记在 `test/unit/onlineMusic/platformNamePlaces.ts`，`test/unit/onlineMusic/omniArchitecture.test.ts` 核对它。
-- **加一个同类的东西只动它自己的目录和注册点**：歌词样式和背景放各自的 `entry.tsx`，由 registry 自动发现；平台在 `providerRegistry.ts` 登记；命令放 `src/components/command-palette/commands/`，一组命令一个 `<组>Commands.ts`，自带界面的单条命令一个 `*Command.ts`，都用 `commandFactories.ts` 里的函数建，切换歌词样式的命令写在那个样式的 `entry.tsx` 里。不在 `App.tsx` 里加分支。衡量一个模块看“再加一个平台、一个歌词样式、一种模组要改哪些地方”。
-- **账号凭据只在登记过的入口写。** 处理一般响应的代码不改登录账号。代表“谁登录着”的 token、userid、cookie 只在小而专一的函数里写：要么只在确认的登录（或同一会话的续期）之后调用，要么函数自己挡掉账号项。写入点登记在 `dev/dedicatus/credentialWriters.mjs`，Dedicatus D604 检查渲染进程经 `providerStorage` 的写入和酷狗桥接层的会话对象；其他平台主进程里的会话仓库还没纳入检查，照同样的规矩写。
-- **渲染进程只经 `electron/preload.cjs` 暴露的接口找主进程。** 窗口都开 `contextIsolation`、关 `nodeIntegration`。
+## 修改后的真机部署
 
-### 命名
+- 完成影响 iOS 界面的代码修改后，默认构建并覆盖安装到用户已连接的实际 iPhone 和 iPad，不启动应用，无需再次询问是否安装。用户当次另有要求时，以用户要求为准。
+- 真机开发版应用标识为 `wow.caicai.coda.dev2`（免费团队已无法再注册 `wow.caicai.coda.dev`，2026-11-28 起改用 `.dev2`）；优先更新设备上已有的 `.dev2` 开发版，保留应用数据，不卸载应用。模拟器与 Mac 开发版仍使用 `wow.caicai.coda.dev`。
+- 免费开发者描述文件每台设备最多同时安装 3 个侧载应用，且约 7 天过期；安装因数量上限失败时说明原因，经用户同意后才卸载其他应用。
+- iPad（`$CODA_IPAD_UDID`）后续开发版更新使用 Wi-Fi 无线部署；USB 用于首次配对或连接排查。安装时显式选择 Network 连接，并确认无线安装结果，不把插线时的 USB 安装成功当作 Wi-Fi 验证。无线不可用时先排查并报告，不静默改用 USB。
+- 设备 UDID 与开发签名团队保存在本地未提交的 `.env.local`（格式见 `.env.example`）：iPad 为 `CODA_IPAD_UDID`，iPhone 为 `CODA_IPHONE_UDID`，团队为 `CODA_DEVELOPMENT_TEAM`。执行前读取该文件，并检查设备连接及签名是否仍有效；不得把这些值写回已提交的文件。
+- iPhone（`$CODA_IPHONE_UDID`）使用同一开发签名团队。执行前重新确认设备连接、解锁及签名状态；可用 `xcrun devicectl` 安装。
+- 使用构建参数覆盖本机签名与应用标识，不为部署修改项目默认签名配置。
+- iPad 运行 iPadOS 16.6，可使用 `ios-deploy` 安装；不要仅依赖 `devicectl` 判断 iPad 是否连接。
+- 若设备未连接、未解锁或签名不可用，明确说明阻塞原因；不得将模拟器构建成功表述为真机安装成功。
+- 分别检查并报告 iPhone 与 iPad 的安装结果；某台设备不可用时，继续向其余可用设备部署。
 
-- 组件文件大写开头（`PlayerPanel.tsx`），其他文件小驼峰（`latticeModel.ts`），文件名不用连字符。按路径找到的固定名字照旧：`entry.tsx`、`tuning.ts`、`*.surface.tsx`。
-- hook 以 `use` 开头。zustand store 叫 `use…Store`：几处共用的放 `src/stores/`，只给一个功能用的放在那个功能的目录里（如 `src/components/login/loginWindowStore.ts`）。
-- 日志行首写 `[模块名]`，见下面的“日志”。
+参考命令（在项目根目录执行，先 `set -a; source .env.local; set +a`）：
 
-### 类型和代码格式
+```sh
+xcodebuild -project ios/CodaIOS.xcodeproj -scheme CodaIOS -configuration Debug -destination "generic/platform=iOS" -derivedDataPath /tmp/coda-device-build -allowProvisioningUpdates DEVELOPMENT_TEAM=$CODA_DEVELOPMENT_TEAM PRODUCT_BUNDLE_IDENTIFIER=wow.caicai.coda.dev2 'INFOPLIST_KEY_CFBundleDisplayName=Coda Dev' build
+python3 Scripts/deploy-ipad-network.py /tmp/coda-device-build/Build/Products/Debug-iphoneos/CodaIOS.app
+```
 
-- 几个功能之间共用的类型（契约）放 `src/types.ts`（全局设置）和 `src/types/`（如 `onlineMusic.ts`）；只给一个功能用的类型放在那个功能的目录里。
-- TypeScript 开着 `strict`；类型检查跑 `npm run typecheck`。
-- 仓库没有自动格式化工具：4 个空格缩进、单引号；文件用 LF 换行、末尾留一个换行（这两条写在 `.editorconfig`）。
-- ESLint 检查这些格式和更多规则（`typescript-eslint` 的 strictTypeChecked、react-hooks、项目约定）：先 `npm run lint:install`（装在 `dev/dedicatus/lint/` 的隔离环境里），再 `npm run lint`。旧代码的违规记在 `eslint-suppressions.json`，只减不增：修好后跑 `npm run lint:prune`，不要往里加。问题按 Dedicatus 的代码（如 `D401`）报，含义见 `dev/dedicatus/codes.mjs`。
+同一真机构建产物可覆盖安装到 iPhone；确认构建成功和设备可用后执行：
 
-### 注释
+```sh
+xcrun devicectl device install app --device "$CODA_IPHONE_UDID" /tmp/coda-device-build/Build/Products/Debug-iphoneos/CodaIOS.app
+```
 
-不要主动移除项目中的注释，也不要在没有明确指令的情况下修改、删除或翻译 `@note` 注释。新建文件时，在导入行结束后写一行注释说明这个文件；复杂的函数写一句注释说明它做什么。
+必须在构建成功后才执行安装，并检查安装结果。
 
-### 界面
+## 修改后的模拟器部署
 
-- 用项目自己的控件：设置页用 `src/components/modal/settings/kit/`（`Select`、`Slider`、`Toggle` 等），别处的下拉框用 `src/components/shared/CustomSelect.tsx`，不用系统自带的 `<select>`。图标只用 `lucide-react`。弹窗、文字测量等现成工具见 `reuse-project-utilities`。
-- 样式用 Tailwind；只属于一个功能的 CSS 文件放在那个功能的目录里（如 `src/components/app/lattice/Lattice.css`）。
-- 界面上的文字都走 i18n（`t()`），三份语言文件 `src/i18n/locales/en.ts`、`zh-CN.ts`、`in.ts` 一起加。繁体中文不用写：构建时由 `dev/i18n/traditionalLocalePlugin.mjs` 从 zh-CN 转出来。主进程（`electron/*.cjs`）自己的文案表也有 zh-TW，要手写成 zh-CN 的转换结果，`test/unit/i18n/traditionalMainProcessText.test.ts` 会核对。
-- 新设置：外观类的进配置导入导出（`src/components/modal/settings/pages/storage/visualConfigTransfer.ts`、`src/utils/appearanceCodec.ts`）；功能类的设置和可执行动作进命令面板。细则见 `settings-feature-integration`。
-
-### 存下来的数据
-
-- 设置值放在 `src/stores/` 对应领域的 `use*SettingsStore` 里，组件里不另起一套 localStorage 读写。新写的读写用 `src/stores/storagePrimitives.ts`；一些旧文件还直接调 localStorage。
-- 已经发布的存储键不改名。`src/stores/` 和各样式 `tuning.ts` 里的键由 `test/unit/stores/storeContract.test.ts` 记着快照；全仓的键（含平台会话、主进程 electron-store）登记在 `dev/dedicatus/storageKeys.mjs`（D507），新键追加进去。外观类 store 的新键还要在 `dev/dedicatus/appearanceDestinations.mjs` 写明进不进配置导入导出（D511）。
-- 主进程新加 IPC 通道，先在 `dev/dedicatus/ipcChannels.mjs` 登记信任级别（D605）。
-
-### 日志
-
-项目内置了开发者日志系统，需要打日志时直接用它，不要另造：`console.log` / `info` / `warn` / `error`，行首写 `[模块名]`。
-渲染进程和主进程的行都在应用内“设置 → 开发者”的面板里可见（“运行日志”开关）；再打开其下的“写入本地文件”，还会写入 `logs/runtime/`。
-写法与取舍（成功也要记，记决定而不是记经过）见 `docs/client-logging.md`。
-日志里直接交抛出的错本身（`console.warn('[模块] ...', error)`），不要只交它的 message：会话日志和 DevTools 靠它记下调用栈，排查要的是完整的原文。要把错放进一个对象或者拆成一句话时，用 `src/utils/errorText.ts` 的 `errorFields` / `errorMessage`。凭据（cookie、token、密码）的值不写进日志行。
-
-### 测试放哪
-
-- 逻辑的单元测试放 `test/unit/<区域>/*.test.ts`，用 Vitest 跑：`npm run test:unit`。
-- 只有真浏览器里才看得到的问题放 `test/component/*.spec.ts`（`npm run test:component`）；整页的界面测试在 `test/ui/`；`npm run test:ui` 两种都跑。手动跑的脚本在 `test/manual/`。
-- `src/` 里不放测试。该跑哪一种、什么时候不要跑构建，见 `testing-strategy`。
-
-### 生成的文件不手改
-
-文件头写着由哪个 `npm run` 脚本生成的（`docs/CODEMAP.md`、`mods/folium.d.ts`、`docs/folium/api.md`），改它的源头，再跑那个脚本。`api/qq.js` 由 `npm run build:vercel-api` 从 `api-ts/qq.ts` 编出来。
-
-### 依赖
-
-音乐平台用的库钉死版本，不写 `^` 或 `~`：我们会替换或直接读其中一些库的内部文件，小版本变了也可能坏。每个平台用哪个库、版本钉在哪几处、上游变了怎么跟，见 `src/services/onlineMusic/UPSTREAMS.md`。
-
-### Shell backend (qq-music-api)
-
-iOS 壳里捆的 QQ 后端（`nodejs-project`，跑在 App 内 127.0.0.1:3212）不在这个仓库里——它来自壳 IPA，打 IPA 时由构建脚本（`~/workspace/folia-ios-inspect/build-lxN.py`）从壳的 stage 里带出来。lx19 起，构建脚本把壳里旧的 qq-music-api 3.1.4 换成仓库 `package.json` 钉的 3.3.6（从本仓库 `node_modules` 里整包拷过去，含它自带的嵌套 `node_modules/ws` 7.5.13），并把壳里 `zod` 从 4.6.5 升到 4.6.7（3.3.6 要 `^4.6.6`；壳里没有别的包用 zod）。原因是 3.1.4 没有 `POST /login/refresh`（3.3.2 才有），App 每小时的续期一直在 404，会话只能活约 3 天。3.3.6 自带 `GET /login/channels`（manifest 路由表），所以 `main.js` 里 2026-10-17 的那条路由补丁在构建时会被跳过（由脚本改 staged `main.js`，不是改仓库）；`configureAuthSessionRepository` 文件仓储补丁在 3.3.6 上接口和会话记录形状都没变，照旧工作。壳里 `nodejs-project/package.json` 不钉依赖版本，真实版本以 `node_modules` 为准。
-
-## 代码定位
-
-按成本从低到高三层：先读 `docs/CODEMAP.md`（`npm run codemap` 从编译器和模块图生成，main 落地后由 `codemap-sync` workflow 重新生成，不会过期）；符号级问题默认用 rg；rg 拿不准时才用 `dev/mcp/ts-code-map/cli.mjs`。什么时候该升级见 `codebase-navigation`。
-
-## 当前项目内 skills
-
-- `development-workflow`：一次代码改动（文档、文案、简单修复和发版准备除外）从开工到交付的标准流程：每次修改自检，PR 或完整功能收尾时派独立子代理审查，逐条核实并修复；最多连续两轮，直到没有中等及以上严重度的问题，第二轮的修复不再审查，在交付报告里写明。
-- `codebase-navigation`：代码定位的三层顺序，定位之后改动要守的依赖方向，以及几个已经不存在、但仍会被搜到的旧名字。
-- `file-modularization`：新代码放在哪里（一个功能的代码放在一起）、什么时候加子目录、哪些文件不能挪、怎么挪，以及入口文件和 `App.tsx` 的大小警戒值。
-- `testing-strategy`：什么时候写新测试，以及该看热加载报错、跑单测、跑 UI 截图测试，还是不要误跑构建。
-- `readme-reference`：改代码、测试、流程或文档前，从仓库内 README 中取仍然有效的上下文，并核对它。
-- `glossary-alignment`：把口头说的组件、视图、状态、面板、模式等说法换成可检索的符号名或模块名。
-- `frontend-runtime-guardrails`：高频动画、`useMotionValueEvent`、`requestAnimationFrame`、`ResizeObserver` 和 React state 更新频率的约束，避免 visualizer 等路径引入高 CPU 或时序错位。
-- `reuse-project-utilities`：先复用仓库已有的工具和库（pretext 文本测量、visualizer runtime、歌词时序 helper、字体和颜色 helper、i18n、lucide 图标、虚拟列表、弹窗），不要重复造轮子。
-- `settings-feature-integration`：新增或调整设置项时的接入位置：视觉设置进外观配置的导入导出，功能性设置和可执行动作进命令面板。
-- `online-song-omni-routing`：在线歌曲的搜索、播放、歌词、歌单、账户和跨平台数据流都经过 Omni，只有平台的 adapter 和 transport 直接接触原始接口。
-- `kugou-provider-alignment`：开发时按 `docs/ku-go-api-docs.md`、`.env.local` 中的真实酷狗服务和 `.dev-credentials/kugou.json` 对齐酷狗 provider 的请求与响应，不猜接口结构。
-- `prepare-folia-release`：稳定版本发布流程：汇总上个稳定版本以来用的人能感到的变化，更新新功能介绍、桌面与 Docker 版本号，并生成可手动粘贴的 Markdown release note。
-- `coven-supervisor`：维护者让 Coven 处理一个范围（v1 只做“按 Dedicatus 基线重构”）时，本 session 当监控者：认领、交 planner 写契约、递给维护者批准、派 generator 工作 session、每轮新开 evaluator 评审、开指向集成分支的 PR、收尾；写 GitHub 只走 coven 的脚本（harness 在 `packages/coven/`，不依赖 Folia；Folia 的适配层在 `dev/coven/`）。
-- `run-desktop`：启动并驱动 Electron 桌面版（隔离的 profile，后台驱动加单条命令的客户端：截图、点击、填表、在页面和主进程里求值、读日志），在真的桌面构建里验证主进程、preload IPC 和桌面专属设置的改动。
-
-四份开发者指南：
-
-- 接入一个新的在线平台：`src/services/onlineMusic/README.md` 的“接入一个新平台”。
-- 平台接入探索页：`src/services/onlineMusic/EXPLORE_ADAPTER.md`。
-- 各平台依赖的上游、版本钉在哪、上游变了怎么跟：`src/services/onlineMusic/UPSTREAMS.md`。
-- 加一个歌词动画样式：`src/components/visualizer/README.md` 的“加一个歌词动画样式”。
-
-## 全局沟通规则
-
-- 回答用户问题时，直接给出结论，不添加无关的辅助性评价措辞。
-- 如果用户指出的是潜在 bug 或不合理设计，需要直接指出问题并给出建议，不回避。
+- 完成影响 iOS 界面的代码修改后，除上述真机部署外，也默认构建并覆盖安装到当前已启动的 iOS 模拟器，无需再次询问。用户当次另有要求时，以用户要求为准。
+- 执行前通过 `xcrun simctl list devices booted` 检查当前已启动的模拟器，仅向这些设备安装；不得为部署自动启动其他模拟器，也不要求凑齐 iPhone 和 iPad。没有已启动的模拟器时，跳过模拟器构建与安装并说明，继续执行真机部署。
+- 单独构建适用于 iOS Simulator 的产物，不使用真机构建产物安装模拟器。使用构建参数指定 `PRODUCT_BUNDLE_IDENTIFIER=wow.caicai.coda.dev`，不为部署修改项目默认配置。
+- 仅在模拟器构建成功后，通过 `xcrun simctl install <设备 UDID> <模拟器 app 路径>` 覆盖安装，保留应用数据，不卸载应用；安装后不启动应用或自动化测试 Runner。
+- 分别检查并报告模拟器的安装结果，与 iPhone、iPad 真机安装结果分开说明；模拟器不可用不影响继续向可用真机部署。

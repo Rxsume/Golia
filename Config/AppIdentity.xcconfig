@@ -1,0 +1,10 @@
+// Shared product identity. Do not put signing credentials in this file.
+// Golia = Coda 0.1.7 (Wow-CaiCai/Coda) with Golia's 流光 lyric page
+// rewritten natively in SwiftUI. The bundle identifier deliberately stays
+// wow.caicai.coda so sideloading this build over Coda keeps its login and
+// library data; rename it here if a side-by-side install is ever wanted.
+CODA_APP_NAME = Golia
+CODA_BUNDLE_IDENTIFIER = wow.caicai.coda
+CODA_DEVELOPMENT_BUNDLE_IDENTIFIER = $(CODA_BUNDLE_IDENTIFIER).dev
+CODA_REPOSITORY = Rxsume/Golia
+CODA_DEVELOPER_NAME = Rxsume
