@@ -716,7 +716,9 @@ final class FluidBackgroundNativeView: PlatformView {
         if surface?.frame != bounds { surface?.frame = bounds }
         CATransaction.commit()
         guard let surface, bounds.width > 0, bounds.height > 0 else { return }
-        let limit: CGFloat = PowerSaving.shouldReduceWork ? 640 : 960
+        // The backdrop is heavily blurred; 768pt of drawable is plenty and
+        // cuts Metal fill cost versus the old 960. Saving power drops to 512.
+        let limit: CGFloat = PowerSaving.shouldReduceWork ? 512 : 768
         let fit = min(1, limit / max(bounds.width, bounds.height))
         let size = CGSize(width: max(1, (bounds.width * fit).rounded()),
                           height: max(1, (bounds.height * fit).rounded()))
@@ -751,12 +753,16 @@ final class FluidBackgroundNativeView: PlatformView {
             return
         }
         guard link == nil else { return }
+        // 20fps is indistinguishable for this slow flow and a third cheaper
+        // than 30; saving power / a hot device drops to 12.
+        let framesPerSecond = PowerSaving.shouldReduceWork ? 12 : 20
         #if os(macOS)
         let display = displayLink(target: target, selector: #selector(FluidBackgroundLinkTarget.step(_:)))
-        display.preferredFrameRateRange = CAFrameRateRange(minimum: 20, maximum: 30, preferred: 30)
+        display.preferredFrameRateRange = CAFrameRateRange(minimum: 10, maximum: 20,
+                                                          preferred: Float(framesPerSecond))
         #else
         let display = CADisplayLink(target: target, selector: #selector(FluidBackgroundLinkTarget.step(_:)))
-        display.preferredFramesPerSecond = 30
+        display.preferredFramesPerSecond = framesPerSecond
         #endif
         display.add(to: .main, forMode: .common)
         link = display

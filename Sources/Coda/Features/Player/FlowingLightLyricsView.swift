@@ -25,14 +25,25 @@ struct FlowingLightLyricsView: View {
     @EnvironmentObject private var settings: SettingsManager
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var tick: UInt = 0
+    @State private var breathingUp = false
 
     private var updatesContinuously: Bool {
         player.isPlaying && !player.isBuffering
     }
 
+    /// What restarts the word-boundary refresh task.
+    private struct ScheduleID: Equatable {
+        var index: Int?
+        var seekRevision: UInt
+        var running: Bool
+    }
+
     var body: some View {
-        // Sample the lyric clock on a sleeping task, like the scrubber: a
-        // running TimelineView made the Mac window re-lay out every frame.
+        // Event-driven refresh: sleep until the next word starts or ends
+        // instead of re-rendering at 30fps. The old fixed-rate tick re-ran
+        // the custom flow layout and every word's shadows/blur thirty times
+        // a second, which dropped frames and heated the phone; word states
+        // only change at word boundaries, so that is when we redraw.
         let _ = tick
         GeometryReader { geo in
             let time = cursor.playbackTime
@@ -54,10 +65,12 @@ struct FlowingLightLyricsView: View {
             }
             .frame(width: geo.size.width, height: geo.size.height)
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.35), value: index)
-            .task(id: updatesContinuously) {
+            .task(id: ScheduleID(index: index, seekRevision: cursor.seekRevision,
+                                 running: updatesContinuously)) {
                 guard updatesContinuously else { return }
                 while !Task.isCancelled {
-                    try? await Task.sleep(for: .seconds(1.0 / 30.0))
+                    let delay = secondsUntilNextWordBoundary()
+                    try? await Task.sleep(for: .seconds(delay))
                     guard !Task.isCancelled else { return }
                     tick &+= 1
                 }
@@ -67,6 +80,27 @@ struct FlowingLightLyricsView: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(currentLineText)
         .accessibilityIdentifier("flowingLightLyrics")
+    }
+
+    /// Seconds until the next word in the current line starts or ends (or
+    /// the next line begins), capped so seeks and stalls re-sync within a
+    /// second even if a boundary was misjudged.
+    private func secondsUntilNextWordBoundary() -> TimeInterval {
+        let time = cursor.playbackTime
+        guard let index = cursor.activeIndex, lyrics.lines.indices.contains(index) else {
+            return 0.5
+        }
+        var next = TimeInterval.infinity
+        for word in displayWords(for: lyrics.lines[index], index: index) {
+            if word.start > time + 0.001 { next = min(next, word.start) }
+            if word.end > time + 0.001 { next = min(next, word.end) }
+        }
+        if lyrics.lines.indices.contains(index + 1) {
+            let lineStart = lyrics.lines[index + 1].time
+            if lineStart > time + 0.001 { next = min(next, lineStart) }
+        }
+        guard next.isFinite else { return 0.5 }
+        return min(max(next - time, 0.02), 1.0)
     }
 
     private var currentLineText: String {
@@ -81,7 +115,6 @@ struct FlowingLightLyricsView: View {
         let line = lyrics.lines[index]
         let words = displayWords(for: line, index: index)
         let fontSize = min(46, max(30, width * 0.088)).rounded()
-        let breathing = breathingOffset(at: Date())
         VStack(spacing: 18) {
             Spacer(minLength: 0)
             FlowingLightFlowLayout(spacing: fontSize * 0.32, rowSpacing: fontSize * 0.55) {
@@ -93,11 +126,21 @@ struct FlowingLightLyricsView: View {
                         fontSize: fontSize,
                         reduceMotion: reduceMotion
                     )
+                    .equatable()
                 }
             }
             .padding(.horizontal, 24)
-            .offset(y: breathing.offset)
-            .scaleEffect(breathing.scale)
+            // Breathing runs on CoreAnimation (repeat-forever), so it costs
+            // no SwiftUI re-renders; it rests while paused or saving power.
+            .offset(y: breathingEnabled ? (breathingUp ? -10 : 10) : 0)
+            .scaleEffect(breathingEnabled ? (breathingUp ? 1.005 : 0.995) : 1)
+            .animation(breathingEnabled
+                       ? .easeInOut(duration: 3.5).repeatForever(autoreverses: true) : nil,
+                       value: breathingUp)
+            .onAppear { breathingUp = true }
+            .onChange(of: player.isPlaying) { playing in
+                if playing { breathingUp = true }
+            }
 
             if settings.showLyricsTranslation,
                let translation = line.translation?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -122,11 +165,9 @@ struct FlowingLightLyricsView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    /// Whole-line breathing float: 14pt over 7 seconds, scale ±1%.
-    private func breathingOffset(at date: Date) -> (offset: CGFloat, scale: CGFloat) {
-        guard !reduceMotion, !PowerSaving.shouldReduceWork, player.isPlaying else { return (0, 1) }
-        let phase = date.timeIntervalSinceReferenceDate / 7.0 * 2 * Double.pi
-        return (CGFloat(sin(phase)) * -14, 1 + CGFloat(sin(phase)) * 0.01)
+    /// Whole-line breathing float: ±10pt over 7 seconds, scale ±0.5%.
+    private var breathingEnabled: Bool {
+        !reduceMotion && !PowerSaving.shouldReduceWork && player.isPlaying
     }
 
     private func state(of word: LyricWord, at time: TimeInterval) -> FlowingLightWordState {
@@ -195,7 +236,7 @@ private enum FlowingLightWordState: Equatable {
 
 /// A word's resting pose, deterministic in (line start, word index) — the
 /// same sine hash the web original uses, so poses never reshuffle on redraw.
-private struct FlowingLightPose {
+private struct FlowingLightPose: Equatable {
     let offsetX: CGFloat
     let offsetY: CGFloat
     let rotation: Double
@@ -215,7 +256,9 @@ private struct FlowingLightPose {
     }
 }
 
-private struct FlowingLightWord: View {
+/// Equatable so unchanged words skip re-rendering at each word boundary;
+/// only the word that just lit up (and the one that just passed) redraws.
+private struct FlowingLightWord: View, Equatable {
     let word: LyricWord
     let pose: FlowingLightPose
     let state: FlowingLightWordState
@@ -226,10 +269,10 @@ private struct FlowingLightWord: View {
         Text(word.text)
             .font(.system(size: fontSize, weight: .bold))
             .foregroundStyle(.white)
-            .shadow(color: glowColor, radius: state == .active ? 20 : 8)
-            .shadow(color: glowColor.opacity(0.55), radius: state == .active ? 42 : 0)
+            // One shadow only, and none while waiting: stacked large-radius
+            // shadows plus a blur per word were the main offscreen-pass cost.
+            .shadow(color: glowColor, radius: glowRadius)
             .opacity(opacity)
-            .blur(radius: blur)
             .scaleEffect(scale)
             .rotationEffect(.degrees(rotation))
             .offset(x: reduceMotion ? 0 : pose.offsetX * 0.35, y: offsetY)
@@ -239,7 +282,19 @@ private struct FlowingLightWord: View {
     private var glowColor: Color {
         // Warm gold, matching the festive icon; the sung word flares, the
         // passed words keep a faint afterglow.
-        Color(red: 1.0, green: 0.72, blue: 0.28).opacity(state == .waiting ? 0 : 0.85)
+        switch state {
+        case .waiting: return .clear
+        case .active: return Color(red: 1.0, green: 0.72, blue: 0.28).opacity(0.9)
+        case .passed: return Color(red: 1.0, green: 0.72, blue: 0.28).opacity(0.35)
+        }
+    }
+
+    private var glowRadius: CGFloat {
+        switch state {
+        case .waiting: return 0
+        case .active: return 18
+        case .passed: return 6
+        }
     }
 
     private var opacity: Double {
@@ -248,11 +303,6 @@ private struct FlowingLightWord: View {
         case .active: return 1
         case .passed: return 0.82
         }
-    }
-
-    private var blur: CGFloat {
-        guard !reduceMotion else { return 0 }
-        return state == .waiting ? 10 : 0
     }
 
     private var scale: CGFloat {

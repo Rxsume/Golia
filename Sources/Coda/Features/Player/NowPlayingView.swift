@@ -212,12 +212,19 @@ struct NowPlayingView: View {
     private func backdrop(size: CGSize) -> some View {
         #if os(iOS)
         let immersive = showsMotionCover(size: size)
+        // Fullscreen flowing lyrics (controls auto-hidden): the backdrop
+        // holds a still frame instead of flowing, the single biggest
+        // heat/battery saving on this page.
+        let fullscreenFlowingLyrics = usesPortraitLayout(size: size) && showsFlowingLightLyrics
+            && portraitControlsCollapsed && iPadPanel == .lyrics && playlistTrack == nil
         #else
         let immersive = false
+        let fullscreenFlowingLyrics = false
         #endif
         // The flowing background rests while the motion cover hides it.
         return NowPlayingFluidBackground(artwork: artworkImage, artworkKey: player.currentTrack?.album.picUrl,
-                                         colors: colors, playing: player.isPlaying && !immersive)
+                                         colors: colors,
+                                         playing: player.isPlaying && !immersive && !fullscreenFlowingLyrics)
             .environment(\.colorScheme, backgroundColorScheme)
             #if os(iOS)
             .overlay {
@@ -293,25 +300,24 @@ struct NowPlayingView: View {
         var utilityGap: CGFloat { 4 * scale }
         var utilityHeight: CGFloat { 50 * scale }
         var trackHeight: CGFloat { 7 * scale }
-        var totalHeight: CGFloat { 280 * scale }
+        /// Transport + gap + progress (in the old volume row's place) + utility.
+        var totalHeight: CGFloat { 224 * scale }
     }
 
     private func playbackControls<Utility: View>(width: CGFloat, animated: Bool = false,
                                                  metrics: ControlMetrics? = nil,
                                                  @ViewBuilder utility: () -> Utility) -> some View {
         let metrics = metrics ?? ControlMetrics(width: width)
+        // No volume row: the progress bar sits where the volume slider was,
+        // below the transport controls.
         return VStack(spacing: 0) {
-            controlLayer(animated: animated, offset: 180, showDelay: 0.025, hideDelay: 0.075) {
-                NowPlayingScrubber(showsRemainingTime: true, rowHeight: metrics.progressHeight,
-                                   trackHeight: metrics.trackHeight)
-            }
-            Color.clear.frame(height: metrics.progressGap)
             controlLayer(animated: animated, offset: 165, showDelay: 0.05, hideDelay: 0.05) {
                 PlayerTransportControls(width: width, height: metrics.transportHeight)
             }
             Color.clear.frame(height: metrics.transportGap)
             controlLayer(animated: animated, offset: 148, showDelay: 0.075, hideDelay: 0.025) {
-                volumeControl(rowHeight: metrics.volumeHeight, trackHeight: metrics.trackHeight)
+                NowPlayingScrubber(showsRemainingTime: true, rowHeight: metrics.progressHeight,
+                                   trackHeight: metrics.trackHeight)
             }
             Color.clear.frame(height: metrics.utilityGap)
             controlLayer(animated: animated, offset: 128, showDelay: 0.10, hideDelay: 0) {
@@ -451,11 +457,20 @@ struct NowPlayingView: View {
             // Keep the lyric viewport alive across artwork toggles. Recreating
             // its native text hosts during the transition stalls the first frames.
             VStack(spacing: isNarrow ? Theme.Spacing.small : Theme.Spacing.component) {
+                // Playing for 3s auto-hides the controls and this cover/title
+                // header together, leaving fullscreen lyrics; tapping the
+                // bottom (or blank lyric space) brings everything back.
+                let headerHidden = showsArtwork
+                    || (portraitControlsCollapsed && usesPortraitLyricsInterface)
                 singleColumnTrackHeader(width: contentWidth)
-                .offset(y: showsArtwork && !reducePlayerMotion ? 40 : 0)
-                .opacity(showsArtwork ? 0 : 1)
-                .animation(PortraitPageMotion.header(presented: !showsArtwork, reduced: reducePlayerMotion),
-                           value: showsArtwork)
+                .frame(height: headerHidden ? 0 : nil)
+                .clipped()
+                .offset(y: headerHidden && !reducePlayerMotion ? -24 : 0)
+                .opacity(headerHidden ? 0 : 1)
+                .allowsHitTesting(!headerHidden)
+                .accessibilityHidden(headerHidden)
+                .animation(PortraitPageMotion.header(presented: !headerHidden, reduced: reducePlayerMotion),
+                           value: headerHidden)
 
                 // Pages crossfade only while the panel is on screen; a page
                 // chosen from the artwork is in place before the panel appears.
@@ -523,6 +538,17 @@ struct NowPlayingView: View {
             }
             .allowsHitTesting(!showsFullControls || !portraitControlsCollapsed)
             .accessibilityHidden(showsFullControls && portraitControlsCollapsed)
+
+            // Fullscreen lyrics: tapping the bottom brings the progress bar
+            // and controls back.
+            if portraitControlsCollapsed && usesPortraitLyricsInterface {
+                Color.clear
+                    .frame(width: width, height: 140)
+                    .contentShape(Rectangle())
+                    .onTapGesture { registerPortraitControlsActivity() }
+                    .accessibilityLabel("显示播放控制")
+                    .accessibilityAddTraits(.isButton)
+            }
         }
         .frame(width: width)
         .background {
@@ -598,9 +624,8 @@ struct NowPlayingView: View {
         GeometryReader { available in
             let controlsWidth = portraitControlsWidth(availableWidth: width)
             let metrics = ControlMetrics(width: controlsWidth)
-            let controlsHeight = metrics.progressHeight + metrics.progressGap
-                + metrics.transportHeight + metrics.transportGap
-                + metrics.volumeHeight + metrics.utilityGap + metrics.utilityHeight
+            let controlsHeight = metrics.transportHeight + metrics.transportGap
+                + metrics.progressHeight + metrics.utilityGap + metrics.utilityHeight
             let coverSize = max(0, min(width,
                 available.size.height - controlsHeight - iPadMetadataHeight - 32))
             VStack(spacing: 0) {
@@ -651,8 +676,11 @@ struct NowPlayingView: View {
                 .animation(reducePlayerMotion ? nil : PortraitPageMotion.smooth(duration: 0.48),
                            value: player.isPlaying)
                 // The motion cover takes over the page; the still cover comes
-                // back as it travels to the lyrics header.
-                .opacity(expanded && motionReady ? 0 : 1)
+                // back as it travels to the lyrics header. It also hides with
+                // the header in fullscreen lyrics (controls auto-hidden).
+                .opacity(expanded && motionReady ? 0
+                         : (!expanded && portraitControlsCollapsed && usesPortraitLyricsInterface) ? 0 : 1)
+                .animation(.easeInOut(duration: 0.3), value: portraitControlsCollapsed)
                 .animation(.easeInOut(duration: 0.35), value: expanded && motionReady)
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
@@ -930,7 +958,7 @@ struct NowPlayingView: View {
         let contentHeight = geometry(reserving: 0).contentHeight
         // Landscape height is scarce; size the controls by height so the
         // lyrics keep a usable band while the controls are showing.
-        let metrics = ControlMetrics(scale: min(1, max(0.72, contentHeight * 0.62 / 280)))
+        let metrics = ControlMetrics(scale: min(1, max(0.72, contentHeight * 0.62 / 224)))
         // The song row shares its center line with the right column's bottom
         // utility bar (device, comments, queue, lyrics), so the playlist and
         // favorite buttons sit level with them. A taller row may reach into
@@ -1246,11 +1274,10 @@ struct NowPlayingView: View {
                                        movesMoreToDeviceRow: true, showsMoreBesideFavorite: true,
                                        onAddToPlaylist: togglePlaylistPanel)
             }
+            PlayerTransportControls(width: width)
             NowPlayingScrubber(showsRemainingTime: true, rowHeight: metrics.progressHeight,
                                trackHeight: metrics.trackHeight)
                 .frame(width: width)
-            PlayerTransportControls(width: width)
-            volumeControl(rowHeight: metrics.volumeHeight, trackHeight: metrics.trackHeight)
             HStack {
                 CurrentPlaybackDeviceButton(showsName: false)
                 Spacer()
