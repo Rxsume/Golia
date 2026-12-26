@@ -16,6 +16,14 @@ enum ReleaseChecker {
         let ipaURL: URL?
     }
 
+    /// GitHub download mirrors for mainland-China networks, tried in order
+    /// before the original URL.
+    static let downloadMirrors = ["https://ghfast.top/", "https://gh-proxy.com/"]
+
+    static func acceleratedURLs(for url: URL) -> [URL] {
+        downloadMirrors.compactMap { URL(string: $0 + url.absoluteString) } + [url]
+    }
+
     static var currentVersion: String {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0"
     }

@@ -76,7 +76,8 @@ final class IOSUpdater: NSObject, ObservableObject {
         // Percent-encode the whole URL as the `url` query value so TrollStore's
         // parser reconstructs it exactly (GitHub asset URLs are otherwise safe,
         // but this is robust against any reserved characters).
-        let encoded = ipaURL.absoluteString
+        let downloadURL = ReleaseChecker.acceleratedURLs(for: ipaURL).first ?? ipaURL
+        let encoded = downloadURL.absoluteString
             .addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ipaURL.absoluteString
         guard let url = URL(string: "apple-magnifier://install?url=\(encoded)") else {
             phase = .failed(String(localized: "无法构造安装链接"))
@@ -99,16 +100,27 @@ final class IOSUpdater: NSObject, ObservableObject {
             openReleasePage(release)
             return
         }
-        pendingDownloadFilename = "Coda-\(release.version).ipa"
+        pendingDownloadFilename = "Golia-\(release.version).ipa"
         phase = .downloading(0)
         Task {
-            do {
-                let localURL = try await downloadIPA(from: ipaURL)
-                phase = .readyToInstall(localURL)
-                share(localURL)
-            } catch {
-                phase = .failed(error.localizedDescription)
+            // 国内加速镜像优先，逐个失败再回退 GitHub 原链。
+            var lastError: Error?
+            for candidate in ReleaseChecker.acceleratedURLs(for: ipaURL) {
+                do {
+                    phase = .downloading(0)
+                    let localURL = try await downloadIPA(from: candidate)
+                    // A mirror error page still "downloads" successfully;
+                    // only a real IPA (zip, megabytes) counts.
+                    let size = (try? FileManager.default.attributesOfItem(atPath: localURL.path)[.size] as? Int) ?? 0
+                    guard size > 1_000_000 else { throw URLError(.badServerResponse) }
+                    phase = .readyToInstall(localURL)
+                    share(localURL)
+                    return
+                } catch {
+                    lastError = error
+                }
             }
+            phase = .failed(String(localized: "下载失败（加速镜像与 GitHub 原链均不可达）：\(lastError?.localizedDescription ?? "")"))
         }
     }
 
