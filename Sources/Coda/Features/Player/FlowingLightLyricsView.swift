@@ -124,7 +124,7 @@ struct FlowingLightLyricsView: View {
 
     /// Whole-line breathing float: 14pt over 7 seconds, scale ±1%.
     private func breathingOffset(at date: Date) -> (offset: CGFloat, scale: CGFloat) {
-        guard !reduceMotion, player.isPlaying else { return (0, 1) }
+        guard !reduceMotion, !PowerSaving.shouldReduceWork, player.isPlaying else { return (0, 1) }
         let phase = date.timeIntervalSinceReferenceDate / 7.0 * 2 * Double.pi
         return (CGFloat(sin(phase)) * -14, 1 + CGFloat(sin(phase)) * 0.01)
     }

@@ -230,6 +230,8 @@ final class SettingsManager: ObservableObject {
         static let autoCheckUpdates = "settings.autoCheckUpdates"
         static let desktopLyrics = "settings.showDesktopLyrics"
         static let automix = "settings.automixEnabled"
+        /// Must match `PowerSaving.defaultsKey`.
+        static let powerSaving = "settings.powerSaving"
         /// Removed with the old macOS AutoMix stack, deleted at launch.
         static let legacyAutoMixKeys = [
             "settings.automixTransitions", "settings.automixOrder",
@@ -448,6 +450,13 @@ final class SettingsManager: ObservableObject {
         didSet { RunLog.setting("AutoMix", oldValue, automixEnabled); UserDefaults.standard.set(automixEnabled, forKey: Keys.automix) }
     }
 
+    /// 全局省电（省电与温控）：降低流体背景分辨率、停封面流动与流光呼吸
+    /// 动画、不再预取队列。系统低电量模式与设备发热时也会自动降耗，
+    /// 见 `PowerSaving.shouldReduceWork`。
+    @Published var powerSavingEnabled: Bool {
+        didSet { RunLog.setting("全局省电", oldValue, powerSavingEnabled); UserDefaults.standard.set(powerSavingEnabled, forKey: Keys.powerSaving) }
+    }
+
     #if os(iOS)
     /// Keep the screen from auto-locking while the now-playing page is shown.
     @Published var keepNowPlayingAwake: Bool {
@@ -546,6 +555,7 @@ final class SettingsManager: ObservableObject {
         autoCheckUpdates = defaults.object(forKey: Keys.autoCheckUpdates) as? Bool ?? true
         showDesktopLyrics = defaults.object(forKey: Keys.desktopLyrics) as? Bool ?? false
         automixEnabled = defaults.object(forKey: Keys.automix) as? Bool ?? false
+        powerSavingEnabled = defaults.bool(forKey: Keys.powerSaving)
         Keys.legacyAutoMixKeys.forEach(defaults.removeObject(forKey:))
         #if os(iOS)
         keepNowPlayingAwake = defaults.bool(forKey: Keys.keepNowPlayingAwake)

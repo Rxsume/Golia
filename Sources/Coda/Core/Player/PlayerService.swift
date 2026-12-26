@@ -2668,7 +2668,7 @@ final class PlayerService: ObservableObject {
     private func updatePrefetch() {
         guard isPlaying, SettingsManager.shared.enableAudioCache,
               let current = currentTrack,
-              QueuePrefetcher.permits(network: networkState, lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled)
+              QueuePrefetcher.permits(network: networkState, lowPower: PowerSaving.shouldReduceWork)
         else { cancelQishuiPrefetch(); queuePrefetcher.update(nil); return }
         if current.platformSong?.source == .qishui {
             queuePrefetcher.update(nil)

@@ -716,7 +716,7 @@ final class FluidBackgroundNativeView: PlatformView {
         if surface?.frame != bounds { surface?.frame = bounds }
         CATransaction.commit()
         guard let surface, bounds.width > 0, bounds.height > 0 else { return }
-        let limit: CGFloat = ProcessInfo.processInfo.isLowPowerModeEnabled ? 640 : 960
+        let limit: CGFloat = PowerSaving.shouldReduceWork ? 640 : 960
         let fit = min(1, limit / max(bounds.width, bounds.height))
         let size = CGSize(width: max(1, (bounds.width * fit).rounded()),
                           height: max(1, (bounds.height * fit).rounded()))

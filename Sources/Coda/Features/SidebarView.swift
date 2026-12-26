@@ -248,7 +248,7 @@ struct SidebarView: View {
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
-                    Text(verbatim: "Coda")
+                    Text(verbatim: "Golia")
                         .font(.system(size: identityTextSize, weight: .semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
@@ -539,7 +539,7 @@ struct AccountDetailsView: View {
                 #if os(iOS)
                 ProfileDetailPage(usesArtworkBackdrop: true) {
                     PlaylistDetailHero(artworkURL: nil, title: String(localized: "音乐库"),
-                                           subtitle: String(localized: "登录 Coda"), avatarURL: nil,
+                                           subtitle: String(localized: "登录 Golia"), avatarURL: nil,
                                            metadataText: String(localized: "同步我喜欢的音乐、歌单与收藏"),
                                            circularArtwork: true, showsAvatar: false) {
                         profileActions
@@ -554,7 +554,7 @@ struct AccountDetailsView: View {
                         Button("前往设置启用账号") { openDestination(.sidebar(.settings)) }
                             .buttonStyle(.borderedProminent)
                     } else {
-                        Button("登录 Coda", action: openLogin.callAsFunction)
+                        Button("登录 Golia", action: openLogin.callAsFunction)
                             .buttonStyle(.borderedProminent)
                     }
                 }

@@ -76,6 +76,14 @@ struct LibraryView: View {
                 accountHeader
                     .padding(.horizontal, phoneLayout.contentInset)
                     .padding(.top, Theme.Spacing.component)
+                LibraryDashboard(
+                    onRecents: { openPhoneShortcut(.recents, requiresLogin: false) },
+                    onRanking: { openPhoneShortcut(.playRanking) },
+                    onSync: { openDestination(.settings(.sync)) },
+                    onReport: { openPhoneShortcut(.listeningReport, requiresLogin: false) },
+                    onSettingsPage: { openDestination(.settings($0)) }
+                )
+                .padding(.horizontal, phoneLayout.contentInset)
                 if !aggregate.providers.isEmpty { AggregateLibrarySections() }
                 PlayerClearanceSpacer()
             }

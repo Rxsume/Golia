@@ -9,6 +9,7 @@ enum SettingsPage: Hashable {
     case shortcuts
     #endif
     case autoMix
+    case powerThermal
     case customSources
     case plugins
     case storage
@@ -49,6 +50,7 @@ struct SettingsView: View {
                 SettingsPageLink(page: .general, title: "通用", systemImage: "gearshape")
                 #endif
                 AutoMixSettingsLink()
+                PowerThermalSettingsLink()
             }
 
             Section {
@@ -85,6 +87,7 @@ struct SettingsPageView: View {
         case .shortcuts: ShortcutSettingsView()
         #endif
         case .autoMix: AutoMixSettingsPage()
+        case .powerThermal: PowerThermalSettingsPage()
         case .customSources: CustomSourcesSettingsPage()
         case .plugins: PluginsView()
         case .storage: StorageSettingsPage()
@@ -256,6 +259,59 @@ private struct GeneralSettingsPage: View {
     #endif
 }
 
+private struct PowerThermalSettingsLink: View {
+    @EnvironmentObject private var settings: SettingsManager
+
+    var body: some View {
+        SettingsPageLink(page: .powerThermal, title: "省电与温控", systemImage: "bolt.fill") {
+            Text(settings.powerSavingEnabled ? "全局省电已开" : "温度\(PowerSaving.thermalDescription)")
+        }
+    }
+}
+
+/// 省电与温控：全局省电开关、设备温度与系统低电量状态。
+private struct PowerThermalSettingsPage: View {
+    @EnvironmentObject private var settings: SettingsManager
+    /// Bumped when the system reports a thermal or power-state change.
+    @State private var stateRevision = 0
+
+    var body: some View {
+        SettingsPageForm {
+            Section {
+                Toggle(isOn: $settings.powerSavingEnabled) {
+                    VStack(alignment: .leading, spacing: Theme.Spacing.tight) {
+                        Text("全局省电")
+                        Text("降低播放页流体背景分辨率，停封面流动与流光呼吸动画，不再预取队列歌曲")
+                            .font(Theme.Typography.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .accessibilityIdentifier("powerSavingEnabled")
+            } header: {
+                SettingsPageHeader("省电与温控")
+            } footer: {
+                Text("系统低电量模式开启、或设备明显发热时，即使没开全局省电，也会自动按上面的方式降耗，温度恢复后自动还原。")
+            }
+
+            Section {
+                LabeledContent("设备温度", value: PowerSaving.thermalDescription)
+                LabeledContent("低电量模式", value: PowerSaving.isLowPowerMode ? String(localized: "已开启") : String(localized: "未开启"))
+                LabeledContent("当前状态", value: PowerSaving.shouldReduceWork ? String(localized: "降耗中") : String(localized: "正常"))
+            } header: {
+                Text("温控状态")
+            }
+            .id(stateRevision)
+        }
+        .settingsPageTitle("省电与温控")
+        .onReceive(NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification)) { _ in
+            stateRevision += 1
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name.NSProcessInfoPowerStateDidChange)) { _ in
+            stateRevision += 1
+        }
+    }
+}
+
 private struct AutoMixSettingsPage: View {
     var body: some View {
         SettingsPageForm { AutoMixSettingsSection() }
@@ -290,6 +346,11 @@ private struct StorageSettingsPage: View {
             StorageSpaceSections(model: model, pendingDeletion: $pendingDeletion,
                                  automaticLimitMB: automaticLimitMB) {
                 openDestination(.downloaded)
+            }
+            Section {
+                SettingsPageLink(page: .sync, title: "备份与同步", systemImage: "icloud.and.arrow.up")
+            } footer: {
+                Text("账号、设置与插件可通过 iCloud 同步备份到其他设备。")
             }
         }
         .storageSpaceHost(model: model, pendingDeletion: $pendingDeletion, automaticLimitMB: $automaticLimitMB)
