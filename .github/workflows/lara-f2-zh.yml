@@ -67,7 +67,6 @@ jobs:
             -configuration Release \
             -sdk iphoneos \
             -arch arm64e \
-            -destination 'generic/platform=iOS' \
             -derivedDataPath "$RUNNER_TEMP/lara-dd" \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
