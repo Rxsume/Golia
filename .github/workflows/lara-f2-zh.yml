@@ -1,0 +1,103 @@
+name: lara-f2-zh IPA (unsigned)
+
+# Builds a Simplified-Chinese UI build of Ping-2o/lara-f2.
+# The Chinese translation lives in tools/lara-f2-zh/zh.patch and is applied
+# on top of a pinned upstream commit. This branch exists only as a builder;
+# it does not touch Golia main / coda-merge.
+
+on:
+  push:
+    branches: [lara-f2-zh-build]
+    paths:
+      - '.github/workflows/lara-f2-zh.yml'
+      - 'tools/lara-f2-zh/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lara-f2-zh-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  UPSTREAM_REPO: Ping-2o/lara-f2
+  UPSTREAM_SHA: cacde09807e8587afd95873d1b142ec99e0a093c
+  VERSION: 1.0.16
+
+jobs:
+  build-ipa:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - name: Checkout builder (translation patch)
+        uses: actions/checkout@v4
+
+      - name: Checkout upstream lara-f2 (pinned)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ env.UPSTREAM_SHA }}
+          path: lara-f2-src
+
+      - name: Apply Chinese translation patch
+        run: |
+          cd lara-f2-src
+          git apply --check ../tools/lara-f2-zh/zh.patch
+          git apply ../tools/lara-f2-zh/zh.patch
+          git diff --stat | tail -5
+
+      - name: Setup Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Install ldid
+        run: brew install ldid
+
+      - name: Build unsigned IPA
+        run: |
+          cd lara-f2-src
+          xcodebuild \
+            -project lara.xcodeproj \
+            -scheme lara \
+            -configuration Release \
+            -sdk iphoneos \
+            -arch arm64e \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/lara-dd" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="Config/lara.entitlements" \
+            build
+          APP="$RUNNER_TEMP/lara-dd/Build/Products/Release-iphoneos/lara.app"
+          test -d "$APP"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist"
+          # Chinese UI strings must be compiled into the binary.
+          grep -a -q '运行漏洞' "$APP/lara"
+          grep -a -q '初始化系统' "$APP/lara"
+          echo "Chinese strings verified in binary"
+          rm -rf "$RUNNER_TEMP/payload"
+          mkdir -p "$RUNNER_TEMP/payload/Payload" "$GITHUB_WORKSPACE/dist"
+          cp -R "$APP" "$RUNNER_TEMP/payload/Payload/"
+          /usr/libexec/PlistBuddy -c 'Set :UIFileSharingEnabled true' \
+            "$RUNNER_TEMP/payload/Payload/lara.app/Info.plist" || true
+          ldid -SConfig/lara.entitlements "$RUNNER_TEMP/payload/Payload/lara.app/lara"
+          (cd "$RUNNER_TEMP/payload" && zip -qry \
+            "$GITHUB_WORKSPACE/dist/lara-f2-v$VERSION-zh.ipa" Payload)
+          cd "$GITHUB_WORKSPACE/dist"
+          shasum -a 256 "lara-f2-v$VERSION-zh.ipa" | tee "lara-f2-v$VERSION-zh.ipa.sha256"
+          ls -la
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: lara-f2-v${{ env.VERSION }}-zh-unsigned
+          path: dist/*
+          if-no-files-found: error
