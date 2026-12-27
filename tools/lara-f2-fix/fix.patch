@@ -1,13 +1,13 @@
 diff --git a/lara.xcodeproj/project.pbxproj b/lara.xcodeproj/project.pbxproj
-index 7a12f98..32d8d45 100644
+index 226605e..0121841 100644
 --- a/lara.xcodeproj/project.pbxproj
 +++ b/lara.xcodeproj/project.pbxproj
 @@ -510,7 +510,7 @@
  				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
  				ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS = YES;
  				CODE_SIGN_STYLE = Automatic;
--				CURRENT_PROJECT_VERSION = 24;
-+				CURRENT_PROJECT_VERSION = 25;
+-				CURRENT_PROJECT_VERSION = 28;
++				CURRENT_PROJECT_VERSION = 29;
  				DEVELOPMENT_TEAM = "";
  				ENABLE_PREVIEWS = YES;
  				ENABLE_USER_SCRIPT_SANDBOXING = NO;
@@ -15,8 +15,8 @@ index 7a12f98..32d8d45 100644
  				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
  				ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS = YES;
  				CODE_SIGN_STYLE = Automatic;
--				CURRENT_PROJECT_VERSION = 24;
-+				CURRENT_PROJECT_VERSION = 25;
+-				CURRENT_PROJECT_VERSION = 28;
++				CURRENT_PROJECT_VERSION = 29;
  				DEVELOPMENT_TEAM = "";
  				ENABLE_PREVIEWS = YES;
  				ENABLE_USER_SCRIPT_SANDBOXING = NO;
@@ -428,18 +428,16 @@ index 00902ee..54780e3 100644
          let reinitRc = wasRcReadyBeforeLifecycle
          wasRcReadyBeforeLifecycle = false
 diff --git a/lara/lara.swift b/lara/lara.swift
-index 7176c7a..1a35681 100644
+index b8ed893..bd26221 100644
 --- a/lara/lara.swift
 +++ b/lara/lara.swift
-@@ -122,16 +122,49 @@ struct lara: App {
+@@ -122,9 +122,38 @@ struct lara: App {
                      print("[slide] cache cleared")
                      fflush(stdout)
                  }
 -                _ = RemoteProfileUpdater.shared.ensureProfileForStartup()
 -                offsets_init()
 -                init_offsets()
--                if !CommandLine.arguments.contains("-profiletest") && !CommandLine.arguments.contains("-profilenet") {
--                    RemoteProfileUpdater.shared.startAsync()
 +                if isAutorun {
 +                    // Autorun/test modes keep the original synchronous
 +                    // order: the harness expects offsets ready before the
@@ -447,17 +445,8 @@ index 7176c7a..1a35681 100644
 +                    _ = RemoteProfileUpdater.shared.ensureProfileForStartup()
 +                    offsets_init()
 +                    init_offsets()
-+                    if !CommandLine.arguments.contains("-profiletest") && !CommandLine.arguments.contains("-profilenet") {
-+                        RemoteProfileUpdater.shared.startAsync()
-+                    }
-+                    iconthememgr.startPendingFixupIfPossible()
-+                    // beautiful name root
-+                    // thanks
-+                    mgr.hasOffsets = emergencyfixfunctiontobereplacedlateronquestionmark()
-+                    mgr.startupPrepComplete = true
 +                } else if !mgr.startupPrepStarted {
-+                    // Normal launch: profile fetch (synchronous network +
-+                    // semaphore wait on cache miss), offsets_init and the
++                    // Normal launch: profile startup, offsets_init and the
 +                    // kernelcache offset resolution must not block the
 +                    // main thread — after a respring the app could sit on
 +                    // a rendered-but-dead UI while this ran. Prep runs on
@@ -465,16 +454,14 @@ index 7176c7a..1a35681 100644
 +                    // startupPrepComplete, and the offsets calls are
 +                    // serialized against ContentView's Run-button
 +                    // offsets_init() via mgr's lock (never held across
-+                    // the network fetch).
++                    // the profile work). Upstream v1.0.26 zero-request
++                    // startup removed the startAsync() refresh here; keep
++                    // it removed.
 +                    mgr.startupPrepStarted = true
-+                    let skipProfileRefresh = CommandLine.arguments.contains("-profiletest") || CommandLine.arguments.contains("-profilenet")
 +                    DispatchQueue.global(qos: .userInitiated).async {
 +                        _ = RemoteProfileUpdater.shared.ensureProfileForStartup()
 +                        mgr.offsetsInitSerialized()
 +                        mgr.initOffsetsSerialized()
-+                        if !skipProfileRefresh {
-+                            RemoteProfileUpdater.shared.startAsync()
-+                        }
 +                        let hasOffsets = mgr.emergencyOffsetsSerialized()
 +                        DispatchQueue.main.async {
 +                            mgr.hasOffsets = hasOffsets
@@ -482,15 +469,29 @@ index 7176c7a..1a35681 100644
 +                            iconthememgr.startPendingFixupIfPossible()
 +                        }
 +                    }
++                }
+                 if isAutorun && CommandLine.arguments.contains("-profileindex") {
+                     _ = RemoteProfileUpdater.shared.runIndexDiagnostic()
+                     if CommandLine.arguments.contains("-profileindexonly") {
+@@ -147,10 +176,13 @@ struct lara: App {
+                         return
+                     }
                  }
 -                iconthememgr.startPendingFixupIfPossible()
 -                // beautiful name root
 -                // thanks
 -                mgr.hasOffsets = emergencyfixfunctiontobereplacedlateronquestionmark()
++                if isAutorun {
++                    iconthememgr.startPendingFixupIfPossible()
++                    // beautiful name root
++                    // thanks
++                    mgr.hasOffsets = emergencyfixfunctiontobereplacedlateronquestionmark()
++                    mgr.startupPrepComplete = true
++                }
                  if isAutorun {
                          if CommandLine.arguments.contains("-profiletest") {
                              let ok = RemoteProfileUpdater.shared.runSelfTest()
-@@ -183,8 +216,10 @@ struct lara: App {
+@@ -202,8 +234,10 @@ struct lara: App {
                                                  DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
                                                      print("[lifetest] teardown+exit")
                                                      fflush(stdout)
@@ -503,7 +504,7 @@ index 7176c7a..1a35681 100644
                                                  }
                                              }
                                          }
-@@ -211,8 +246,8 @@ struct lara: App {
+@@ -230,8 +264,8 @@ struct lara: App {
                                          print("[doubleinit] second ds_run=\(r2) vfs=\(vr2) ready=\(vfs_isready()) sbx=\(sr2)")
                                          fflush(stdout)
                                          DispatchQueue.main.async {
@@ -514,7 +515,7 @@ index 7176c7a..1a35681 100644
                                          }
                                      }
                                      return
-@@ -248,8 +283,8 @@ struct lara: App {
+@@ -267,8 +301,8 @@ struct lara: App {
                                          DispatchQueue.main.async {
                                              print("[sysinit] teardown+exit")
                                              fflush(stdout)
@@ -525,7 +526,7 @@ index 7176c7a..1a35681 100644
                                          }
                                      }
                                      return
-@@ -429,9 +464,15 @@ struct lara: App {
+@@ -448,9 +482,15 @@ struct lara: App {
              // program budget. Real suspension arrives as .background below.
              print("[lifecycle] scene inactive (state preserved)")
              fflush(stdout)

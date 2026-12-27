@@ -1,6 +1,6 @@
 name: lara-f2-fix IPA (unsigned)
 
-# Builds Ping-2o/lara-f2 v1.0.23 with a local fix patch for the
+# Builds Ping-2o/lara-f2 v1.0.27 with a local fix patch for the
 # respring-then-reopen freeze (main-thread teardown wait, stuck respring
 # overlay, synchronous startup work, auto-reinit after respring).
 # The patch lives in tools/lara-f2-fix/fix.patch and is applied on top of
@@ -26,9 +26,9 @@ concurrency:
 
 env:
   UPSTREAM_REPO: Ping-2o/lara-f2
-  UPSTREAM_SHA: 700a522c769bcab6dfee0bcbdd058bc3172b697e
-  VERSION: 1.0.23
-  IPA_NAME: lara-f2-v1.0.23-fix1.ipa
+  UPSTREAM_SHA: 390f738ff2200cc3a01e60696790023ee2e8e4d1
+  VERSION: 1.0.27
+  IPA_NAME: lara-f2-v1.0.27-fix1.ipa
 
 jobs:
   build-ipa:
