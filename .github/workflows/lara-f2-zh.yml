@@ -79,8 +79,15 @@ jobs:
           /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist"
           /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist"
           # Chinese UI strings must be compiled into the binary.
-          grep -a -q '运行漏洞' "$APP/lara"
-          grep -a -q '初始化系统' "$APP/lara"
+          # (python byte search: BSD grep in C locale misses UTF-8 in binaries)
+          APP_BIN="$APP/lara" python3 -c "
+          import os, sys
+          data = open(os.environ['APP_BIN'], 'rb').read()
+          for s in ['运行漏洞', '初始化系统', '逃逸沙盒']:
+              ok = s.encode('utf-8') in data or s.encode('utf-16-le') in data
+              print(s, 'found' if ok else 'MISSING')
+              if not ok: sys.exit(1)
+          "
           echo "Chinese strings verified in binary"
           rm -rf "$RUNNER_TEMP/payload"
           mkdir -p "$RUNNER_TEMP/payload/Payload" "$GITHUB_WORKSPACE/dist"
