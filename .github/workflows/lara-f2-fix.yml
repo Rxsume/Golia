@@ -1,36 +1,41 @@
-name: lara-f2-zh IPA (unsigned)
+name: lara-f2-fix IPA (unsigned)
 
-# Builds a Simplified-Chinese UI build of Ping-2o/lara-f2.
-# The Chinese translation lives in tools/lara-f2-zh/zh.patch and is applied
-# on top of a pinned upstream commit. This branch exists only as a builder;
+# Builds Ping-2o/lara-f2 v1.0.23 with a local fix patch for the
+# respring-then-reopen freeze (main-thread teardown wait, stuck respring
+# overlay, synchronous startup work, auto-reinit after respring).
+# The patch lives in tools/lara-f2-fix/fix.patch and is applied on top of
+# a pinned upstream commit. This branch exists only as a builder;
 # it does not touch Golia main / coda-merge.
+# (Earlier this branch built the v1.0.16 Chinese UI build; upstream has
+# shipped its own zh-Hans localization since v1.0.17.)
 
 on:
   push:
     branches: [lara-f2-zh-build]
     paths:
-      - '.github/workflows/lara-f2-zh.yml'
-      - 'tools/lara-f2-zh/**'
+      - '.github/workflows/lara-f2-fix.yml'
+      - 'tools/lara-f2-fix/**'
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: lara-f2-zh-${{ github.ref }}
+  group: lara-f2-fix-${{ github.ref }}
   cancel-in-progress: true
 
 env:
   UPSTREAM_REPO: Ping-2o/lara-f2
-  UPSTREAM_SHA: cacde09807e8587afd95873d1b142ec99e0a093c
-  VERSION: 1.0.16
+  UPSTREAM_SHA: 700a522c769bcab6dfee0bcbdd058bc3172b697e
+  VERSION: 1.0.23
+  IPA_NAME: lara-f2-v1.0.23-fix1.ipa
 
 jobs:
   build-ipa:
     runs-on: macos-26
     timeout-minutes: 45
     steps:
-      - name: Checkout builder (translation patch)
+      - name: Checkout builder (fix patch)
         uses: actions/checkout@v4
 
       - name: Checkout upstream lara-f2 (pinned)
@@ -40,11 +45,11 @@ jobs:
           ref: ${{ env.UPSTREAM_SHA }}
           path: lara-f2-src
 
-      - name: Apply Chinese translation patch
+      - name: Apply respring freeze fix patch
         run: |
           cd lara-f2-src
-          git apply --check ../tools/lara-f2-zh/zh.patch
-          git apply ../tools/lara-f2-zh/zh.patch
+          git apply --check ../tools/lara-f2-fix/fix.patch
+          git apply ../tools/lara-f2-fix/fix.patch
           git diff --stat | tail -5
 
       - name: Setup Xcode
@@ -78,17 +83,9 @@ jobs:
           /usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "$APP/Info.plist"
           /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist"
           /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist"
-          # Chinese UI strings must be compiled into the binary.
-          # (python byte search: BSD grep in C locale misses UTF-8 in binaries)
-          APP_BIN="$APP/lara" python3 -c "
-          import os, sys
-          data = open(os.environ['APP_BIN'], 'rb').read()
-          for s in ['运行漏洞', '初始化系统', '逃逸沙盒']:
-              ok = s.encode('utf-8') in data or s.encode('utf-16-le') in data
-              print(s, 'found' if ok else 'MISSING')
-              if not ok: sys.exit(1)
-          "
-          echo "Chinese strings verified in binary"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Info.plist"
+          test -f "$APP/zh-Hans.lproj/Localizable.strings"
+          echo "zh-Hans localization verified in bundle"
           rm -rf "$RUNNER_TEMP/payload"
           mkdir -p "$RUNNER_TEMP/payload/Payload" "$GITHUB_WORKSPACE/dist"
           cp -R "$APP" "$RUNNER_TEMP/payload/Payload/"
@@ -96,14 +93,14 @@ jobs:
             "$RUNNER_TEMP/payload/Payload/lara.app/Info.plist" || true
           ldid -SConfig/lara.entitlements "$RUNNER_TEMP/payload/Payload/lara.app/lara"
           (cd "$RUNNER_TEMP/payload" && zip -qry \
-            "$GITHUB_WORKSPACE/dist/lara-f2-v$VERSION-zh.ipa" Payload)
+            "$GITHUB_WORKSPACE/dist/$IPA_NAME" Payload)
           cd "$GITHUB_WORKSPACE/dist"
-          shasum -a 256 "lara-f2-v$VERSION-zh.ipa" | tee "lara-f2-v$VERSION-zh.ipa.sha256"
+          shasum -a 256 "$IPA_NAME" | tee "$IPA_NAME.sha256"
           ls -la
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: lara-f2-v${{ env.VERSION }}-zh-unsigned
+          name: lara-f2-v${{ env.VERSION }}-fix1-unsigned
           path: dist/*
           if-no-files-found: error

@@ -1,0 +1,587 @@
+diff --git a/lara.xcodeproj/project.pbxproj b/lara.xcodeproj/project.pbxproj
+index 7a12f98..32d8d45 100644
+--- a/lara.xcodeproj/project.pbxproj
++++ b/lara.xcodeproj/project.pbxproj
+@@ -510,7 +510,7 @@
+ 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+ 				ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS = YES;
+ 				CODE_SIGN_STYLE = Automatic;
+-				CURRENT_PROJECT_VERSION = 24;
++				CURRENT_PROJECT_VERSION = 25;
+ 				DEVELOPMENT_TEAM = "";
+ 				ENABLE_PREVIEWS = YES;
+ 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+@@ -568,7 +568,7 @@
+ 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+ 				ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS = YES;
+ 				CODE_SIGN_STYLE = Automatic;
+-				CURRENT_PROJECT_VERSION = 24;
++				CURRENT_PROJECT_VERSION = 25;
+ 				DEVELOPMENT_TEAM = "";
+ 				ENABLE_PREVIEWS = YES;
+ 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+diff --git a/lara/classes/Logger.swift b/lara/classes/Logger.swift
+index e3dce9b..b25b53e 100644
+--- a/lara/classes/Logger.swift
++++ b/lara/classes/Logger.swift
+@@ -21,6 +21,29 @@ let globallogger = Logger()
+ class Logger: ObservableObject {
+     @Published var logs: [String] = []
+ 
++    // In-memory log caps. The file log is untouched; these only bound
++    // what SwiftUI has to render. A ds/libkrw log flood used to grow
++    // `logs` without limit — and with dividers enabled consecutive
++    // lines merge into the last entry, so that single string could
++    // grow to megabytes and freeze the UI on every update.
++    private let maxLogEntries = 500
++    private let maxLogEntryLength = 16384
++
++    // Main queue only (all callers already dispatch to main).
++    private func trimlogs() {
++        if logs.count > maxLogEntries {
++            logs.removeFirst(logs.count - maxLogEntries)
++        }
++        if let last = logs.last, last.count > maxLogEntryLength {
++            // Keep the tail (most recent lines), cut at a line boundary.
++            var tail = String(last.suffix(maxLogEntryLength / 2))
++            if let newline = tail.firstIndex(of: "\n") {
++                tail = String(tail[tail.index(after: newline)...])
++            }
++            logs[logs.count - 1] = tail
++        }
++    }
++
+     private var lastmessage: String?
+     private var repeatCount = 0
+     private var lastwasdivider = false
+@@ -129,6 +152,7 @@ class Logger: ObservableObject {
+                 self.lastmessage = message
+             }
+ 
++            self.trimlogs()
+             self.lastwasdivider = false
+         }
+ 
+@@ -160,7 +184,8 @@ class Logger: ObservableObject {
+             } else {
+                 self.logs[self.logs.count - 1] += "\n" + message
+             }
+-            
++
++            self.trimlogs()
+             self.lastwasdivider = false
+             self.pendingdivider = true
+         }
+@@ -249,6 +274,7 @@ class Logger: ObservableObject {
+             let filtered = lines.filter { !shouldignore($0) }
+             DispatchQueue.main.async {
+                 self.logs.append(contentsOf: filtered)
++                self.trimlogs()
+             }
+             appendtofile(filtered)
+             for line in filtered {
+diff --git a/lara/classes/laramgr.swift b/lara/classes/laramgr.swift
+index 00902ee..54780e3 100644
+--- a/lara/classes/laramgr.swift
++++ b/lara/classes/laramgr.swift
+@@ -105,6 +105,47 @@ final class laramgr: ObservableObject {
+     var pendingTeardownReinitAfter: Bool = true
+     var pendingTeardownWaitSeconds: Double = 3.0
+     var respringInProgress: Bool = false
++    // When the in-flight lifecycle teardown started (main thread only);
++    // used by the foreground self-heal in handleSceneBecameActive().
++    var lifecycleTeardownStartedAt: Date?
++    // Set by respring(): the scenePhase .background teardown that fires
++    // while SpringBoard respawns must not re-arm wasDs/wasRc and auto
++    // re-run the exploit on foreground — ds_run after a respring hangs in
++    // ANE daemon connection rotation. Cleared when the user manually
++    // taps Run Exploit and the run actually starts.
++    var suppressAutoReinitAfterRespring: Bool = false
++    // When the respring overlay was shown (main thread only).
++    var respringOverlayShownAt: Date?
++    // Startup offset/profile preparation (background queue in lara.swift).
++    // run() refuses to start until this is true so ds_run never races the
++    // profile/offset globals being written by the prep sequence.
++    var startupPrepComplete: Bool = false
++    var startupPrepStarted: Bool = false
++    // Serializes offsets_init()/init_offsets()/emergencyfix...() between
++    // the background startup prep and ContentView's Run button, which
++    // calls offsets_init() on the main thread. Never held across the
++    // profile network fetch, so the main thread cannot block on it for
++    // longer than one offsets call.
++    private let offsetsInitLock = NSLock()
++
++    func offsetsInitSerialized() {
++        offsetsInitLock.lock()
++        offsets_init()
++        offsetsInitLock.unlock()
++    }
++
++    func initOffsetsSerialized() {
++        offsetsInitLock.lock()
++        init_offsets()
++        offsetsInitLock.unlock()
++    }
++
++    func emergencyOffsetsSerialized() -> Bool {
++        offsetsInitLock.lock()
++        let result = emergencyfixfunctiontobereplacedlateronquestionmark()
++        offsetsInitLock.unlock()
++        return result
++    }
+     
+     static let shared = laramgr()
+     static let fontpath = "/System/Library/Fonts/Core/SFUI.ttf"
+@@ -120,7 +161,12 @@ final class laramgr: ObservableObject {
+         let bundleFolder: String
+     }
+     
+-    func run(completion: ((Bool) -> Void)? = nil) {
++    // manual=true only from the user's Run Exploit tap (ContentView).
++    // maybeReinitAfterLifecycle() and the autorun modes call run() with
++    // manual=false so they cannot clear the post-respring auto-reinit
++    // suppression; autorun is unaffected because the flag is only set by
++    // respring() and only consulted in maybeReinitAfterLifecycle().
++    func run(manual: Bool = false, completion: ((Bool) -> Void)? = nil) {
+         guard !dsrunning, !lifecycleTeardownInFlight else {
+             let why = dsrunning ? "exploit already running" : "lifecycle teardown in progress"
+             print("[run] blocked: \(why)")
+@@ -129,6 +175,13 @@ final class laramgr: ObservableObject {
+             completion?(false)
+             return
+         }
++        guard startupPrepComplete || gAutorunMode else {
++            print("[run] blocked: startup offset/profile prep still running")
++            fflush(stdout)
++            dsstatus = L("Preparing offsets — tap Run again in a moment")
++            completion?(false)
++            return
++        }
+         guard lara_profile_ready() else {
+             dsattempted = true
+             dsfailed = true
+@@ -139,6 +192,12 @@ final class laramgr: ObservableObject {
+             completion?(false)
+             return
+         }
++        if manual {
++            // The user explicitly asked to run again after a respring;
++            // only clear the suppression once the run actually starts so
++            // a blocked tap cannot re-arm foreground auto-reinit.
++            suppressAutoReinitAfterRespring = false
++        }
+         dsrunning = true
+         dsready = false
+         dsfailed = false
+@@ -264,16 +323,36 @@ final class laramgr: ObservableObject {
+         globallogger.log("panic disabled in data-only libkrw port (RO write not supported)")
+     }
+ 
+-    func respring() {
++    func respring(waitAttempts: Int = 0) {
+         guard !showrespring, !respringInProgress else { return }
+         if lifecycleTeardownInFlight {
+-            logmsg("(respring) waiting for lifecycle teardown to finish...")
++            // Bounded wait (~30 s): a hung cleanup must not leave an
++            // infinite 0.4 s retry/log loop running. The foreground
++            // self-heal clears a stuck teardown after 15 s, after which
++            // the user can tap Respring again.
++            guard waitAttempts < 75 else {
++                logmsg("(respring) gave up waiting for lifecycle teardown; tap Respring again")
++                return
++            }
++            if waitAttempts == 0 {
++                logmsg("(respring) waiting for lifecycle teardown to finish...")
++            }
+             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+-                self?.respring()
++                self?.respring(waitAttempts: waitAttempts + 1)
+             }
+             return
+         }
+         respringInProgress = true
++        // Suppress foreground auto-reinit until the user manually runs
++        // the exploit again. The respring teardown itself is
++        // reinitAfter:false, but scenePhase .background during the
++        // SpringBoard respawn calls handlebg -> teardown(reinitAfter:true),
++        // which can re-arm wasDsReadyBeforeLifecycle if ds_is_ready() is
++        // still true; the auto ds_run on foreground then hangs in ANE
++        // daemon connection rotation with the UI rendered but dead.
++        suppressAutoReinitAfterRespring = true
++        wasDsReadyBeforeLifecycle = false
++        wasRcReadyBeforeLifecycle = false
+         logmsg("(respring) preparing: tearing down RemoteCall and carrier first")
+         // Never trigger the respring overlay until cleanupQueue has finished
+         // destroying RemoteCall and the socket carrier.  If an exploit run is
+@@ -285,21 +364,48 @@ final class laramgr: ObservableObject {
+             self.respringInProgress = false
+             guard !self.lifecycleTeardownInFlight else { return }
+             self.logmsg("(respring) teardown complete; triggering respring overlay")
++            self.respringOverlayShownAt = Date()
+             self.showrespring = true
+             DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+-                guard let self else { return }
+-                if self.showrespring {
+-                    self.showrespring = false
+-                    self.logmsg("(respring) overlay cleared")
+-                }
++                self?.clearRespringOverlay(reason: "timer")
+             }
+         }, reinitAfter: false, waitSeconds: 10.0)
+     }
+ 
++    // Clear the respring overlay (and, via dismantleUIView, kill its
++    // WKWebView JS interval). Called from the 2 s timer, on foreground,
++    // and as soon as the scene leaves .active so the overlay can never
++    // survive a respring/background cycle and wedge the UI on return.
++    // The .inactive case is debounced by overlay age: navigator.share()
++    // in the payload can present a share sheet and flip the scene to
++    // .inactive within milliseconds, and clearing then would dismantle
++    // the payload before it has done its work. .background and the
++    // timer/foreground paths clear unconditionally.
++    func clearRespringOverlay(reason: String) {
++        guard showrespring else { return }
++        if reason == "scene-inactive",
++           let shownAt = respringOverlayShownAt,
++           Date().timeIntervalSince(shownAt) < 1.0 {
++            logmsg("(respring) overlay kept through early inactive (share sheet?)")
++            return
++        }
++        showrespring = false
++        respringOverlayShownAt = nil
++        logmsg("(respring) overlay cleared (\(reason))")
++    }
++
+     // MARK: - App lifecycle teardown / foreground re-init
+ 
+     func teardownForLifecycle(reason: String, completion: (() -> Void)? = nil,
+                               reinitAfter: Bool = true, waitSeconds: Double = 3.0) {
++        // All lifecycle state (@Published included) is main-thread only.
++        if !Thread.isMainThread {
++            DispatchQueue.main.async { [weak self] in
++                self?.teardownForLifecycle(reason: reason, completion: completion,
++                                           reinitAfter: reinitAfter, waitSeconds: waitSeconds)
++            }
++            return
++        }
+         print("[lifecycle] teardownForLifecycle reason=\(reason) inFlight=\(lifecycleTeardownInFlight) dsrunning=\(dsrunning) dsready=\(dsready) rcready=\(rcready) reinit=\(reinitAfter)")
+         fflush(stdout)
+         if lifecycleTeardownInFlight {
+@@ -327,7 +433,9 @@ final class laramgr: ObservableObject {
+             return
+         }
+         lifecycleTeardownInFlight = true
++        lifecycleTeardownStartedAt = Date()
+         lifecycleGeneration &+= 1
++        let generation = lifecycleGeneration
+         let hadDs = dsready || ds_is_ready()
+         let hadRc = rcready || rcrunning || sbProc != nil || ytProc != nil
+         if reinitAfter {
+@@ -355,8 +463,35 @@ final class laramgr: ObservableObject {
+         logmsg("lifecycle teardown (\(reason)): hadDs=\(hadDs) hadRc=\(hadRc)")
+         print("[lifecycle] perform teardown begin reason=\(reason) hadDs=\(hadDs) hadRc=\(hadRc) proc=\(proc != nil) yt=\(yt != nil)")
+         fflush(stdout)
+-        let sem = DispatchSemaphore(value: 0)
+-        cleanupQueue.async {
++        // Never block the calling (main) thread waiting for cleanup: a
++        // hung RemoteCall destroy/ds_fini used to wedge the main runloop
++        // for waitSeconds and, if the scene transition froze it there,
++        // leave a rendered-but-dead UI until reboot. Cleanup runs on
++        // cleanupQueue; completion fires exactly once on the main queue,
++        // either when cleanup finishes or when waitSeconds elapses,
++        // whichever comes first. On timeout the in-flight flag stays set
++        // (no respring/reinit over live kernel state) until cleanup
++        // actually finishes late, which then clears the flag and runs
++        // the usual maybeReinit. completionFired is only touched on the
++        // main queue (timeout work item + cleanup-finish dispatch), so
++        // the exactly-once check needs no lock.
++        var completionFired = false
++        func fireCompletionOnce() {
++            guard !completionFired else { return }
++            completionFired = true
++            completion?()
++        }
++        let timeoutWork = DispatchWorkItem { [weak self] in
++            guard let self,
++                  self.lifecycleGeneration == generation,
++                  self.lifecycleTeardownInFlight else { return }
++            print("[lifecycle] perform teardown wait=TIMEOUT reason=\(reason)")
++            fflush(stdout)
++            self.logmsg("lifecycle teardown timed out (\(reason)); not reinitializing")
++            fireCompletionOnce()
++        }
++        DispatchQueue.main.asyncAfter(deadline: .now() + waitSeconds, execute: timeoutWork)
++        cleanupQueue.async { [weak self] in
+             print("[lifecycle] cleanupQueue: destroy remote call begin")
+             fflush(stdout)
+             proc?.destroy()
+@@ -368,34 +503,30 @@ final class laramgr: ObservableObject {
+             ds_fini()
+             print("[lifecycle] cleanupQueue: ds_fini done")
+             fflush(stdout)
+-            sem.signal()
+-        }
+-        let waitResult = sem.wait(timeout: .now() + waitSeconds)
+-        let done = (waitResult == .success)
+-        print("[lifecycle] perform teardown wait=\(done ? "done" : "TIMEOUT") reason=\(reason)")
+-        fflush(stdout)
+-        if !done {
+-            // Cleanup is still running on cleanupQueue; keep the teardown flag
+-            // set and do not trigger respring/reinit over live kernel state.
+-            self.logmsg("lifecycle teardown timed out (\(reason)); not reinitializing")
+-            cleanupQueue.async { [weak self] in
+-                DispatchQueue.main.async {
+-                    guard let self else { return }
++            DispatchQueue.main.async {
++                timeoutWork.cancel()
++                guard let self else {
++                    fireCompletionOnce()
++                    return
++                }
++                // A foreground self-heal (or a newer teardown) may have
++                // superseded this generation while cleanup was hung;
++                // only the current generation may clear the in-flight
++                // flag or trigger reinit, otherwise a stale cleanup
++                // finishing late would unlock a newer teardown early.
++                let isCurrent = self.lifecycleGeneration == generation
++                if isCurrent {
+                     self.lifecycleTeardownInFlight = false
+-                    self.logmsg("lifecycle teardown finished late (\(reason))")
+-                    completion?()
+-                    if reinitAfter && self.sceneIsActive {
+-                        self.maybeReinitAfterLifecycle()
+-                    }
++                    self.lifecycleTeardownStartedAt = nil
++                }
++                self.logmsg(completionFired
++                    ? "lifecycle teardown finished late (\(reason))"
++                    : "lifecycle teardown done (\(reason))")
++                fireCompletionOnce()
++                if isCurrent && reinitAfter && self.sceneIsActive {
++                    self.maybeReinitAfterLifecycle()
+                 }
+             }
+-            return
+-        }
+-        lifecycleTeardownInFlight = false
+-        self.logmsg("lifecycle teardown done (\(reason))")
+-        completion?()
+-        if reinitAfter && self.sceneIsActive {
+-            self.maybeReinitAfterLifecycle()
+         }
+     }
+ 
+@@ -416,15 +547,35 @@ final class laramgr: ObservableObject {
+         yt?.destroy()
+         ds_fini()
+         lifecycleTeardownInFlight = false
++        lifecycleTeardownStartedAt = nil
+     }
+ 
+     func handleSceneBecameActive() {
+         print("[lifecycle] handleSceneBecameActive dsready=\(dsready) rcready=\(rcready) wasDs=\(wasDsReadyBeforeLifecycle) wasRc=\(wasRcReadyBeforeLifecycle) inFlight=\(lifecycleTeardownInFlight)")
+         fflush(stdout)
+         sceneIsActive = true
+-        if showrespring {
+-            showrespring = false
+-            logmsg("(respring) overlay cleared on foreground")
++        clearRespringOverlay(reason: "foreground")
++        // Self-heal: a teardown hung in cleanup for over 15 s must not
++        // lock the user out of Run Exploit/respring forever. Force-clear
++        // the flag and bump the generation so the hung cleanup, if it
++        // ever finishes, cannot clear a newer teardown's flag or fire a
++        // stale reinit. The cleanup itself may still be running on
++        // cleanupQueue; that risk is logged and preferable to a UI that
++        // only a reboot can recover.
++        if lifecycleTeardownInFlight,
++           let startedAt = lifecycleTeardownStartedAt,
++           Date().timeIntervalSince(startedAt) > 15.0 {
++            logmsg("lifecycle teardown in flight for >15s; force-clearing so Run Exploit is available again (cleanup may still be running)")
++            print("[lifecycle] self-heal: force-clearing stuck teardown")
++            fflush(stdout)
++            lifecycleTeardownInFlight = false
++            lifecycleTeardownStartedAt = nil
++            lifecycleGeneration &+= 1
++            respringInProgress = false
++            // Do not let the maybeReinit below auto-run over the still
++            // hung cleanup; recovery is a manual Run Exploit tap.
++            wasDsReadyBeforeLifecycle = false
++            wasRcReadyBeforeLifecycle = false
+         }
+         maybeReinitAfterLifecycle()
+     }
+@@ -439,6 +590,16 @@ final class laramgr: ObservableObject {
+         fflush(stdout)
+         guard sceneIsActive, !lifecycleTeardownInFlight, !dsrunning, !dsready else { return }
+         guard wasDsReadyBeforeLifecycle else { return }
++        if suppressAutoReinitAfterRespring {
++            // A background teardown during the respring re-armed wasDs;
++            // do not auto-run the exploit after a respring (ds_run hangs
++            // in ANE daemon connection rotation). The user can still tap
++            // Run Exploit manually, which clears the suppression.
++            wasDsReadyBeforeLifecycle = false
++            wasRcReadyBeforeLifecycle = false
++            logmsg("lifecycle foreground reinit skipped after respring; tap Run Exploit manually")
++            return
++        }
+         wasDsReadyBeforeLifecycle = false
+         let reinitRc = wasRcReadyBeforeLifecycle
+         wasRcReadyBeforeLifecycle = false
+diff --git a/lara/lara.swift b/lara/lara.swift
+index 7176c7a..1a35681 100644
+--- a/lara/lara.swift
++++ b/lara/lara.swift
+@@ -122,16 +122,49 @@ struct lara: App {
+                     print("[slide] cache cleared")
+                     fflush(stdout)
+                 }
+-                _ = RemoteProfileUpdater.shared.ensureProfileForStartup()
+-                offsets_init()
+-                init_offsets()
+-                if !CommandLine.arguments.contains("-profiletest") && !CommandLine.arguments.contains("-profilenet") {
+-                    RemoteProfileUpdater.shared.startAsync()
++                if isAutorun {
++                    // Autorun/test modes keep the original synchronous
++                    // order: the harness expects offsets ready before the
++                    // 0.5 s delayed mgr.run() below.
++                    _ = RemoteProfileUpdater.shared.ensureProfileForStartup()
++                    offsets_init()
++                    init_offsets()
++                    if !CommandLine.arguments.contains("-profiletest") && !CommandLine.arguments.contains("-profilenet") {
++                        RemoteProfileUpdater.shared.startAsync()
++                    }
++                    iconthememgr.startPendingFixupIfPossible()
++                    // beautiful name root
++                    // thanks
++                    mgr.hasOffsets = emergencyfixfunctiontobereplacedlateronquestionmark()
++                    mgr.startupPrepComplete = true
++                } else if !mgr.startupPrepStarted {
++                    // Normal launch: profile fetch (synchronous network +
++                    // semaphore wait on cache miss), offsets_init and the
++                    // kernelcache offset resolution must not block the
++                    // main thread — after a respring the app could sit on
++                    // a rendered-but-dead UI while this ran. Prep runs on
++                    // a background queue; mgr.run() refuses to start until
++                    // startupPrepComplete, and the offsets calls are
++                    // serialized against ContentView's Run-button
++                    // offsets_init() via mgr's lock (never held across
++                    // the network fetch).
++                    mgr.startupPrepStarted = true
++                    let skipProfileRefresh = CommandLine.arguments.contains("-profiletest") || CommandLine.arguments.contains("-profilenet")
++                    DispatchQueue.global(qos: .userInitiated).async {
++                        _ = RemoteProfileUpdater.shared.ensureProfileForStartup()
++                        mgr.offsetsInitSerialized()
++                        mgr.initOffsetsSerialized()
++                        if !skipProfileRefresh {
++                            RemoteProfileUpdater.shared.startAsync()
++                        }
++                        let hasOffsets = mgr.emergencyOffsetsSerialized()
++                        DispatchQueue.main.async {
++                            mgr.hasOffsets = hasOffsets
++                            mgr.startupPrepComplete = true
++                            iconthememgr.startPendingFixupIfPossible()
++                        }
++                    }
+                 }
+-                iconthememgr.startPendingFixupIfPossible()
+-                // beautiful name root
+-                // thanks
+-                mgr.hasOffsets = emergencyfixfunctiontobereplacedlateronquestionmark()
+                 if isAutorun {
+                         if CommandLine.arguments.contains("-profiletest") {
+                             let ok = RemoteProfileUpdater.shared.runSelfTest()
+@@ -183,8 +216,10 @@ struct lara: App {
+                                                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                                                     print("[lifetest] teardown+exit")
+                                                     fflush(stdout)
+-                                                    mgr.teardownForLifecycle(reason: "lifetest-done", reinitAfter: false)
+-                                                    exit(0)
++                                                    // Teardown is async now; exit from its
++                                                    // completion so cleanup still runs first
++                                                    // (bounded by the teardown timeout).
++                                                    mgr.teardownForLifecycle(reason: "lifetest-done", completion: { exit(0) }, reinitAfter: false)
+                                                 }
+                                             }
+                                         }
+@@ -211,8 +246,8 @@ struct lara: App {
+                                         print("[doubleinit] second ds_run=\(r2) vfs=\(vr2) ready=\(vfs_isready()) sbx=\(sr2)")
+                                         fflush(stdout)
+                                         DispatchQueue.main.async {
+-                                            mgr.teardownForLifecycle(reason: "doubleinit-done", reinitAfter: false, waitSeconds: 10)
+-                                            exit((r2 == 0 && vr2 == 0 && sr2 == 0) ? 0 : 2)
++                                            let exitCode: Int32 = (r2 == 0 && vr2 == 0 && sr2 == 0) ? 0 : 2
++                                            mgr.teardownForLifecycle(reason: "doubleinit-done", completion: { exit(exitCode) }, reinitAfter: false, waitSeconds: 10)
+                                         }
+                                     }
+                                     return
+@@ -248,8 +283,8 @@ struct lara: App {
+                                         DispatchQueue.main.async {
+                                             print("[sysinit] teardown+exit")
+                                             fflush(stdout)
+-                                            mgr.teardownForLifecycle(reason: "sysinit-done", reinitAfter: false)
+-                                            exit((vr == 0 && sr == 0) ? 0 : 2)
++                                            let exitCode: Int32 = (vr == 0 && sr == 0) ? 0 : 2
++                                            mgr.teardownForLifecycle(reason: "sysinit-done", completion: { exit(exitCode) }, reinitAfter: false)
+                                         }
+                                     }
+                                     return
+@@ -429,9 +464,15 @@ struct lara: App {
+             // program budget. Real suspension arrives as .background below.
+             print("[lifecycle] scene inactive (state preserved)")
+             fflush(stdout)
++            // Kernel state is preserved through .inactive, but the
++            // respring overlay is not: leaving it up across a respring
++            // transition wedges the UI on return. Debounced inside
++            // clearRespringOverlay for the payload's share sheet.
++            mgr.clearRespringOverlay(reason: "scene-inactive")
+ 
+         case .background:
+             print("[lifecycle] scene background")
++            mgr.clearRespringOverlay(reason: "scene-background")
+             fflush(stdout)
+             if !CommandLine.arguments.contains("-lifetest") && !CommandLine.arguments.contains("-sysinit") && !CommandLine.arguments.contains("-sigtermtest") { globallogger.stopcapture() }
+             handlebg("background")
+diff --git a/lara/views/app/ContentView.swift b/lara/views/app/ContentView.swift
+index cdcb0dd..c5fe695 100644
+--- a/lara/views/app/ContentView.swift
++++ b/lara/views/app/ContentView.swift
+@@ -84,8 +84,16 @@ struct ContentView: View {
+                 }
+             }) {
+                 Button((mgr.dsattempted && mgr.dsfailed) ? "Retry Exploit" : "Run Exploit", action: {
+-                    offsets_init()
+-                    mgr.run()
++                    // Serialized against the background startup prep;
++                    // skipped while prep is still running so the main
++                    // thread never waits on the offsets lock (run()
++                    // then reports "preparing offsets" instead).
++                    // manual=true clears post-respring auto-reinit
++                    // suppression once the run actually starts.
++                    if mgr.startupPrepComplete {
++                        mgr.offsetsInitSerialized()
++                    }
++                    mgr.run(manual: true)
+                 })
+                 .disabled(mgr.dsready || mgr.dsrunning || isdebugged())
+             }
+diff --git a/lara/views/other/respring.swift b/lara/views/other/respring.swift
+index 14a9acc..8702681 100644
+--- a/lara/views/other/respring.swift
++++ b/lara/views/other/respring.swift
+@@ -74,4 +74,16 @@ struct respringview: UIViewRepresentable {
+             ww.loadHTMLString(respringdoc, baseURL: nil)
+         }
+     }
++
++    // SwiftUI removing the overlay must actually stop the payload: the
++    // setInterval(0) share/alloc loop otherwise keeps running in a
++    // detached WKWebView and can keep the app wedged after a respring.
++    static func dismantleUIView(_ ww: WKWebView, coordinator: Coordinator) {
++        coordinator.loaded = false
++        ww.stopLoading()
++        if let blank = URL(string: "about:blank") {
++            ww.load(URLRequest(url: blank))
++        }
++        ww.removeFromSuperview()
++    }
+ }
