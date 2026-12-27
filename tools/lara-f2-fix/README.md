@@ -36,3 +36,5 @@ History: this branch previously built a v1.0.16 Simplified-Chinese UI
 build (`tools/lara-f2-zh/zh.patch`, removed here; still in git
 history). Upstream ships zh-Hans localization since v1.0.17, so only
 the fix patch is maintained now.
+
+CI retrigger: previous run 52095068467 was queue-cancelled with no runner assigned.
