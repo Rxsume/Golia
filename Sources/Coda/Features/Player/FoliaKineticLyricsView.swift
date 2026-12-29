@@ -352,12 +352,14 @@ struct FoliaSeamlessStageView: View {
                     }
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                // Keep lyric lines clear of the floating top/bottom bars:
-                // the stage renders inside the bars' footprint instead of
-                // full-bleed underneath them.
-                .padding(.top, geo.safeAreaInsets.top + 56)
-                .padding(.bottom, geo.safeAreaInsets.bottom + 108)
+                // While the floating bars are shown, keep lyric lines clear
+                // of them by rendering inside their footprint; once controls
+                // auto-hide (or in immersive full-screen) the stage goes
+                // full-bleed edge to edge.
+                .padding(.top, controlsShown ? geo.safeAreaInsets.top + 56 : 0)
+                .padding(.bottom, controlsShown ? geo.safeAreaInsets.bottom + 108 : 0)
                 .background(Color.black.ignoresSafeArea())
+                .animation(.easeInOut(duration: 0.28), value: controlsShown)
 
                 // Top floating frosted pills + Bottom ultra-slim translucent playback bar.
                 VStack(spacing: 0) {
