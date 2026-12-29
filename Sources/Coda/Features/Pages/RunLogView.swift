@@ -3,6 +3,8 @@ import UniformTypeIdentifiers
 
 /// Settings › 运行日志: read the run log, copy it, export it to a file, or clear it.
 struct RunLogView: View {
+    var showsDoneButton = false
+    @Environment(\.dismiss) private var dismiss
     @StateObject private var model = RunLogModel()
     @State private var category: RunLog.Category?
     @State private var problemsOnly = false
@@ -16,7 +18,52 @@ struct RunLogView: View {
         let matching = model.entries.filter { entry in
             (category == nil || entry.category == category?.rawValue) && (!problemsOnly || entry.isProblem)
         }
-        Form {
+        logForm(matching: matching)
+            .navigationTitle("运行日志与性能诊断")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(.visible, for: .navigationBar)
+            #endif
+            .toolbar {
+                if showsDoneButton {
+                    #if os(iOS)
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button("关闭") { dismiss() }
+                    }
+                    #endif
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("完成") { dismiss() }
+                    }
+                }
+            }
+            .task { await model.reload() }
+            .refreshable { await model.reload() }
+            .confirmationDialog("清空运行日志？", isPresented: $confirmsClear, titleVisibility: .visible) {
+                Button("清空", role: .destructive) {
+                    Task { await model.clear() }
+                }
+            } message: {
+                Text("已记录的内容将被删除，无法恢复。")
+            }
+            .fileExporter(isPresented: Binding(get: { exportDocument != nil },
+                                               set: { if !$0 { exportDocument = nil } }),
+                          document: exportDocument, contentType: .plainText,
+                          defaultFilename: RunLog.exportFileName) { result in
+                switch result {
+                case .success(let url):
+                    RunLog.info(.app, "已导出运行日志：\(url.lastPathComponent)")
+                    ToastCenter.shared.show(String(localized: "运行日志已导出"))
+                case .failure(let error):
+                    if (error as NSError).code == NSUserCancelledError { return }
+                    RunLog.error(.app, "导出运行日志失败：\(RunLog.describe(error))")
+                    ToastCenter.shared.show(String(localized: "导出失败：\(error.localizedDescription)"))
+                }
+            }
+    }
+
+    @ViewBuilder
+    private func logForm(matching: [RunLogEntry]) -> some View {
+        let form = Form {
             Group {
                 Section {
                     Button {
@@ -38,6 +85,18 @@ struct RunLogView: View {
                     .disabled(model.entries.isEmpty)
                 } footer: {
                     Text("记录启动、账号、播放与音源、下载、缓存清理、设置更改、同步、更新和界面提示等操作，不记录 Cookie、登录令牌或搜索词。日志保存在本机，反馈问题时可附上。")
+                        .font(Theme.Typography.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Section {
+                    Toggle("闪退后自动弹出上报提示", isOn: Binding(
+                        get: { !CrashReportManager.shared.promptDisabled },
+                        set: { CrashReportManager.shared.promptDisabled = !$0 }
+                    ))
+                    .tint(Theme.accent)
+                } footer: {
+                    Text("开启后，下次启动检测到意外闪退会弹窗提供一键复制并跳转 GitHub 提交页；相同闪退 24 小时内只提示一次。")
                         .font(Theme.Typography.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -96,34 +155,16 @@ struct RunLogView: View {
             }
             .pageFormRows()
         }
-        .pageFormStyle()
-        .nativeTabBarScrolling()
-        .navigationTitle("运行日志")
-        #if os(iOS)
-        .navigationBarTitleDisplayMode(.inline)
-        #endif
-        .task { await model.reload() }
-        .refreshable { await model.reload() }
-        .confirmationDialog("清空运行日志？", isPresented: $confirmsClear, titleVisibility: .visible) {
-            Button("清空", role: .destructive) {
-                Task { await model.clear() }
-            }
-        } message: {
-            Text("已记录的内容将被删除，无法恢复。")
-        }
-        .fileExporter(isPresented: Binding(get: { exportDocument != nil },
-                                           set: { if !$0 { exportDocument = nil } }),
-                      document: exportDocument, contentType: .plainText,
-                      defaultFilename: RunLog.exportFileName) { result in
-            switch result {
-            case .success(let url):
-                RunLog.info(.app, "已导出运行日志：\(url.lastPathComponent)")
-                ToastCenter.shared.show(String(localized: "运行日志已导出"))
-            case .failure(let error):
-                if (error as NSError).code == NSUserCancelledError { return }
-                RunLog.error(.app, "导出运行日志失败：\(RunLog.describe(error))")
-                ToastCenter.shared.show(String(localized: "导出失败：\(error.localizedDescription)"))
-            }
+        if showsDoneButton {
+            #if os(iOS)
+            form.formStyle(.grouped)
+            #else
+            form.pageFormStyle()
+            #endif
+        } else {
+            form
+                .pageFormStyle()
+                .nativeTabBarScrolling()
         }
     }
 

@@ -454,38 +454,164 @@ extension ScriptPlatform: PlatformPlayback, PlatformAudioQualities, PlatformPlay
 }
 
 /// Hands the start and end of each of the platform's own playbacks to
-/// `reports@1.reportPlayback`.
+/// `reports@1.reportPlayback`, tracking real audible duration via `PlaybackListeningAccumulator`
+/// and falling back to `PlatformCloudSyncManager` (native NetEase weblog + persistent retry outbox).
 @MainActor
 final class ScriptPlayReporter: PlatformPlayReporter {
     private weak var platform: ScriptPlatform?
-    private var current: JSONValue?
+    private var currentTrack: Track?
+    private var currentSongJSON: JSONValue?
+    private var currentSourceID: Int = 0
+    private var currentDuration: TimeInterval = 0
+    private var currentAccountUID: String?
+    private var accumulator = PlaybackListeningAccumulator()
+    private var pendingTask: Task<Void, Never>?
 
     init(platform: ScriptPlatform) { self.platform = platform }
 
     func begin(_ report: PlaybackReport) {
-        guard let platform, platform.has("reports@1", "reportPlayback"), let song = platform.store.song(of: report.track),
-              song.source == platform.provider else { current = nil; return }
-        let json = PluginModels.json(song)
-        current = json
-        send(["type": "start", "song": json, "position": .number(report.position),
-              "quality": report.quality.map(JSONValue.string) ?? .null])
+        guard let platform, report.track.provider == platform.provider else {
+            clearCurrent()
+            return
+        }
+        currentTrack = report.track
+        currentSourceID = report.sourceID
+        currentDuration = report.track.duration
+        currentAccountUID = PlatformCloudSyncManager.shared.currentAccountUserID(for: platform.provider)
+        accumulator = PlaybackListeningAccumulator()
+
+        if platform.has("reports@1", "reportPlayback"),
+           let song = platform.store.song(of: report.track),
+           song.source == platform.provider {
+            let json = PluginModels.json(song)
+            currentSongJSON = json
+            sendPlugin([
+                "type": "start",
+                "song": json,
+                "position": .number(report.position),
+                "quality": report.quality.map(JSONValue.string) ?? .null,
+            ], provider: platform.provider)
+        } else {
+            currentSongJSON = nil
+        }
+    }
+
+    func sample(position: TimeInterval, advancing: Bool) {
+        guard currentTrack != nil else { return }
+        accumulator.sample(position: position, advancing: advancing, uptime: ProcessInfo.processInfo.systemUptime)
+    }
+
+    func willSeek(position: TimeInterval) {
+        accumulator.discontinuity()
+    }
+
+    func restart() {
+        clearCurrent()
     }
 
     func finish(_ end: PlaybackEnd) {
-        guard let song = current else { return }
-        current = nil
-        send(["type": "end", "song": song, "position": .number(end.position), "progress": .number(end.progress),
-              "duration": .number(end.duration), "completed": .bool(end.completed)])
+        guard let track = currentTrack, let platform else {
+            clearCurrent()
+            return
+        }
+        let heardSeconds = Int(accumulator.seconds.rounded())
+        let effectiveDuration = end.duration > 0 ? end.duration : currentDuration
+        let effectiveProgress = heardSeconds > 0 ? TimeInterval(heardSeconds) : end.progress
+        let songJSON = currentSongJSON
+        let sourceID = currentSourceID
+        let accountUID = currentAccountUID
+        let provider = platform.provider
+        let completed = end.completed || (effectiveDuration > 0 && Double(heardSeconds) >= effectiveDuration * 0.85)
+        clearCurrent()
+
+        guard SettingsManager.shared.platformCloudSyncEnabled else { return }
+        // Only send real heard seconds (skip accidental <5s clicks).
+        guard heardSeconds >= PlatformCloudSyncManager.minimumScrobbleSeconds else { return }
+
+        let prev = pendingTask
+        pendingTask = Task { @MainActor in
+            await prev?.value
+            if let songJSON, platform.has("reports@1", "reportPlayback") {
+                do {
+                    _ = try await platform.call("reports@1", "reportPlayback", [
+                        "type": "end",
+                        "song": songJSON,
+                        "position": .number(end.position),
+                        "progress": .number(effectiveProgress),
+                        "duration": .number(effectiveDuration),
+                        "completed": .bool(completed),
+                    ])
+                    PlatformCloudSyncManager.shared.recordUploadSuccess(provider: provider)
+                    return
+                } catch {
+                    let msg = error.localizedDescription
+                    PlatformCloudSyncManager.shared.recordUploadFailure(provider: provider, message: msg)
+                    if provider == .netease {
+                        _ = await PlatformCloudSyncManager.shared.submitNeteaseFallbackIfPossible(
+                            track: track,
+                            sourceID: sourceID,
+                            heardSeconds: heardSeconds,
+                            completed: completed
+                        )
+                        return
+                    }
+                    if let uid = accountUID, !uid.isEmpty {
+                        PlatformCloudSyncManager.shared.enqueuePlaybackLog(
+                            provider: provider,
+                            accountUserID: uid,
+                            trackID: track.id,
+                            trackName: track.name,
+                            sourceID: sourceID,
+                            heardSeconds: heardSeconds,
+                            durationSeconds: Int(max(0, effectiveDuration)),
+                            completed: completed,
+                            lastError: msg
+                        )
+                    }
+                    return
+                }
+            }
+            if provider == .netease {
+                _ = await PlatformCloudSyncManager.shared.submitNeteaseFallbackIfPossible(
+                    track: track,
+                    sourceID: sourceID,
+                    heardSeconds: heardSeconds,
+                    completed: completed
+                )
+            }
+        }
     }
 
     func flush(position: TimeInterval) {
-        finish(.init(position: position, progress: 0, duration: 0, completed: false))
+        let elapsed = max(accumulator.seconds, 0)
+        finish(.init(position: position, progress: elapsed, duration: currentDuration, completed: false))
     }
 
-    func skipCurrent() { current = nil }
+    func waitForPendingSubmissions(timeout: TimeInterval) async {
+        guard let task = pendingTask else { return }
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask { await task.value }
+            group.addTask { try? await Task.sleep(for: .seconds(max(0.1, timeout))) }
+            await group.next()
+            group.cancelAll()
+        }
+    }
 
-    private func send(_ event: JSONValue) {
-        guard let platform else { return }
+    func skipCurrent() {
+        clearCurrent()
+    }
+
+    private func clearCurrent() {
+        currentTrack = nil
+        currentSongJSON = nil
+        currentSourceID = 0
+        currentDuration = 0
+        currentAccountUID = nil
+        accumulator = PlaybackListeningAccumulator()
+    }
+
+    private func sendPlugin(_ event: JSONValue, provider: MusicProvider) {
+        guard let platform, SettingsManager.shared.platformCloudSyncEnabled else { return }
         Task { _ = try? await platform.call("reports@1", "reportPlayback", event) }
     }
 }
@@ -651,7 +777,8 @@ extension ScriptPlatform: PlatformHomeFeed, PlatformExplore, PlatformQishuiFeed 
     }
 
     var exploreShelves: [ExploreShelf] {
-        dynamicExploreShelves ?? Self.mapShelves(registration.value("explore@1", "shelves")?.array ?? [])
+        guard registration.has("explore@1") else { return [] }
+        return dynamicExploreShelves ?? Self.mapShelves(registration.value("explore@1", "shelves")?.array ?? [])
     }
 
     func refreshExploreShelves() async -> Bool? {
@@ -764,6 +891,117 @@ extension ScriptPlatform: PlatformRankingPeriods, PlatformProfileStatistics {
             "profile": ["follows": value["follows"]?.int as Any, "followeds": value["followeds"]?.int as Any,
                         "playlistCount": value["playlistCount"]?.int as Any],
         ].compactMapValues { $0 is NSNull ? nil : $0 })
+    }
+}
+
+extension ScriptPlatform: PlatformMusicVideo {
+    func musicVideo(for track: Track, preferredResolution: Int) async throws -> MusicVideoStream? {
+        guard registration.has("media.mv@1", "getMVUrl") else { return nil }
+        var payload: [String: JSONValue] = [
+            "title": .string(track.name),
+            "artist": .string(track.artistNames),
+            "album": .string(track.album.name),
+            "duration": .number(track.duration),
+            "preferredResolution": .number(Double(preferredResolution)),
+        ]
+        if track.mvID > 0 {
+            payload["mvId"] = .string(String(track.mvID))
+        }
+        if let song = store.song(of: track) {
+            payload["song"] = PluginModels.json(song)
+        }
+        let value = try await call("media.mv@1", "getMVUrl", .object(payload))
+        guard !value.isNull else { return nil }
+        return parseMusicVideoStream(value, fallbackTrack: track)
+    }
+
+    func searchMusicVideos(keyword: String, artist: String?, limit: Int) async throws -> [MusicVideoSearchHit] {
+        guard registration.has("media.mv@1", "searchMV") else { return [] }
+        let value = try await call(
+            "media.mv@1",
+            "searchMV",
+            .string(keyword),
+            artist.map(JSONValue.string) ?? .null,
+            .number(Double(max(1, limit)))
+        )
+        let rows = value.array ?? value["items"]?.array ?? []
+        return rows.compactMap { row in
+            guard let id = row["id"]?.string, !id.isEmpty,
+                  let title = row["title"]?.string, !title.isEmpty else { return nil }
+            return MusicVideoSearchHit(
+                id: id,
+                providerRaw: provider.rawValue,
+                title: title,
+                artist: row["artist"]?.string ?? "",
+                coverURL: row["coverUrl"]?.string ?? row["cover"]?.string,
+                duration: row["duration"]?.double ?? 0,
+                isOfficialDirect: row["isOfficialDirect"]?.bool ?? false
+            )
+        }
+    }
+
+    func musicVideo(byID mvID: String, title: String, artist: String, coverURL: String?, duration: TimeInterval, preferredResolution: Int) async throws -> MusicVideoStream? {
+        let payload: [String: JSONValue] = [
+            "mvId": .string(mvID),
+            "title": .string(title),
+            "artist": .string(artist),
+            "coverUrl": coverURL.map(JSONValue.string) ?? .null,
+            "duration": .number(duration),
+            "preferredResolution": .number(Double(preferredResolution)),
+        ]
+        if registration.has("media.mv@1", "getMVById") {
+            let value = try await call("media.mv@1", "getMVById", .string(mvID), .object(payload))
+            guard !value.isNull else { return nil }
+            let dummy = Track.localAudioFile(id: 0, name: title, artist: artist, album: "", durationMS: Int(duration * 1000), artworkFileURL: nil)
+            return parseMusicVideoStream(value, fallbackTrack: dummy)
+        }
+        guard registration.has("media.mv@1", "getMVUrl") else { return nil }
+        let value = try await call("media.mv@1", "getMVUrl", .object(payload))
+        guard !value.isNull else { return nil }
+        let dummy = Track.localAudioFile(id: 0, name: title, artist: artist, album: "", durationMS: Int(duration * 1000), artworkFileURL: nil)
+        return parseMusicVideoStream(value, fallbackTrack: dummy)
+    }
+
+    private func parseMusicVideoStream(_ value: JSONValue, fallbackTrack: Track) -> MusicVideoStream? {
+        var variants: [MusicVideoVariant] = []
+        if let list = value["variants"]?.array {
+            for item in list {
+                guard let rawURL = item["url"]?.string,
+                      let url = URL(string: rawURL),
+                      let scheme = url.scheme?.lowercased(),
+                      scheme == "https" || scheme == "http" else { continue }
+                let resolution = item["resolution"]?.int ?? item["r"]?.int ?? 720
+                let label = item["label"]?.string ?? "\(resolution)P"
+                var headers: [String: String] = [:]
+                if let headerObj = item["headers"]?.object {
+                    for (k, v) in headerObj {
+                        if let s = v.string { headers[k] = s }
+                    }
+                }
+                variants.append(MusicVideoVariant(resolution: resolution, label: label, url: url, headers: headers))
+            }
+        } else if let rawURL = value["url"]?.string, let url = URL(string: rawURL) {
+            let resolution = value["resolution"]?.int ?? 720
+            var headers: [String: String] = [:]
+            if let headerObj = value["headers"]?.object {
+                for (k, v) in headerObj {
+                    if let s = v.string { headers[k] = s }
+                }
+            }
+            variants.append(MusicVideoVariant(resolution: resolution, label: "\(resolution)P", url: url, headers: headers))
+        }
+        guard !variants.isEmpty else { return nil }
+        variants.sort { $0.resolution > $1.resolution }
+        let id = value["id"]?.string ?? "\(provider.rawValue):\(fallbackTrack.id)"
+        return MusicVideoStream(
+            id: id,
+            providerRaw: provider.rawValue,
+            title: value["title"]?.string ?? fallbackTrack.name,
+            artist: value["artist"]?.string ?? fallbackTrack.artistNames,
+            coverURL: value["coverUrl"]?.string ?? value["cover"]?.string ?? fallbackTrack.album.picUrl,
+            duration: value["duration"]?.double ?? fallbackTrack.duration,
+            variants: variants
+        )
     }
 }
 

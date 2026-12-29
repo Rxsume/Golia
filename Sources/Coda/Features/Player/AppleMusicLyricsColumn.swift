@@ -52,6 +52,7 @@ struct AppleMusicLyricsColumn: View {
     /// (and diff every row) on unrelated updates such as volume or buffering.
     private var player: PlayerService { .shared }
     @ObservedObject private var cursor = PlayerService.shared.lyricsCursor
+    @ObservedObject private var blurGate = LyricBlurGate.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.nowPlayingLyricsPresented) private var isPresented
     #if os(iOS)
@@ -60,6 +61,7 @@ struct AppleMusicLyricsColumn: View {
     #endif
     @Environment(\.nowPlayingFlushPanelEdges) private var flushPanelEdges
     @State private var activeIndex: Int?
+    @State private var displayedActiveIndices: Set<Int> = []
     @State private var isUserScrolling = false
     @State private var scrollGeometry = LyricScrollGeometry()
     #if os(macOS)
@@ -68,6 +70,7 @@ struct AppleMusicLyricsColumn: View {
     @State private var movement: LyricScrollMovement?
     #endif
     @State private var seekFeedback: LyricSeekFeedback?
+    @State private var shareExcerpt: LyricExcerpt?
 
     private let anchor = UnitPoint(x: 0.5, y: 0.36)
 
@@ -123,20 +126,24 @@ struct AppleMusicLyricsColumn: View {
                         ForEach(Array(lyrics.lines.enumerated()), id: \.element.id) { index, line in
                             AppleMusicLyricRow(
                                 line: line,
-                                isActive: cursor.activeIndices.contains(index),
+                                isActive: (isPresented ? cursor.activeIndices : displayedActiveIndices).contains(index),
                                 distance: index - (activeIndex ?? 0),
                                 isBrowsing: isUserScrolling,
                                 isSeekTarget: seekFeedback?.index == index,
                                 fontSize: fontSize,
-                                viewportHeight: viewport.size.height
-                            ) {
-                                seekFeedback = LyricSeekFeedback(
-                                    index: index, revision: cursor.seekRevision &+ 1
-                                )
-                                player.seek(to: line.time - player.lyricsTimeOffset)
-                                isUserScrolling = false
-                                follow(index, proxy: proxy, height: viewport.size.height, animated: true, isManualSeek: true)
-                            }
+                                viewportHeight: viewport.size.height,
+                                seek: {
+                                    seekFeedback = LyricSeekFeedback(
+                                        index: index, revision: cursor.seekRevision &+ 1
+                                    )
+                                    player.seek(to: line.time - player.lyricsTimeOffset)
+                                    isUserScrolling = false
+                                    follow(index, proxy: proxy, height: viewport.size.height, animated: true, isManualSeek: true)
+                                },
+                                onLongPressShare: {
+                                    openShare(at: index)
+                                }
+                            )
                             // Rows only re-render when their own visual inputs
                             // change; a line change touches a handful of rows.
                             .equatable()
@@ -260,9 +267,23 @@ struct AppleMusicLyricsColumn: View {
                 .onChange(of: isPresented) { visible in
                     seekFeedback = nil
                     if visible {
-                        follow(cursor.activeIndex, proxy: proxy, height: viewport.size.height, animated: false)
+                        movement = nil
+                        guard activeIndex != cursor.activeIndex || displayedActiveIndices != cursor.activeIndices else {
+                            return
+                        }
+                        DispatchQueue.main.async {
+                            guard isPresented else { return }
+                            displayedActiveIndices = cursor.activeIndices
+                            activeIndex = cursor.activeIndex
+                            follow(cursor.activeIndex, proxy: proxy, height: viewport.size.height, animated: false)
+                        }
                     } else {
                         movement = nil
+                    }
+                }
+                .onChange(of: cursor.activeIndices) { indices in
+                    if isPresented {
+                        displayedActiveIndices = indices
                     }
                 }
                 .onChange(of: reduceMotion) { reduced in
@@ -270,6 +291,7 @@ struct AppleMusicLyricsColumn: View {
                 }
                 .onAppear {
                     activeIndex = cursor.activeIndex
+                    displayedActiveIndices = cursor.activeIndices
                     scrollGeometry.followedIndex = cursor.activeIndex
                     scrollGeometry.handledRevision = cursor.seekRevision
                     // Wait for the scroll view to lay out before restoring position.
@@ -340,8 +362,16 @@ struct AppleMusicLyricsColumn: View {
                 .lyricsScrollTracking(isUserScrolling: $isUserScrolling) {
                     follow(cursor.activeIndex, proxy: proxy, height: viewport.size.height, animated: true, isBrowsingReturn: true)
                 }
+                .sheet(item: $shareExcerpt) { excerpt in
+                    LyricShareStudio(excerpt: excerpt)
+                }
             }
         }
+    }
+
+    private func openShare(at index: Int) {
+        guard let track = player.currentTrack, !lyrics.lines.isEmpty else { return }
+        shareExcerpt = LyricExcerpt(track: track, lines: lyrics.lines.map(\.text), anchor: index)
     }
 
     private func lyricsViewportMask(height: CGFloat) -> some View {
@@ -811,11 +841,14 @@ private struct AppleMusicLyricRow: View, Equatable {
     let fontSize: CGFloat
     let viewportHeight: CGFloat
     let seek: () -> Void
+    var onLongPressShare: () -> Void = {}
 
     @EnvironmentObject private var settings: SettingsManager
+    @ObservedObject private var lyricFonts = LyricFontLibrary.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorSchemeContrast) private var contrast
     @ObservedObject private var blurGate = LyricBlurGate.shared
+    @State private var suppressNextSeekUntil: Date = .distantPast
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.line == rhs.line && lhs.isActive == rhs.isActive
@@ -833,14 +866,18 @@ private struct AppleMusicLyricRow: View, Equatable {
         return distance < 0 ? 0.30 : max(0.30, 0.58 - Double(abs(distance)) * 0.055)
     }
 
+    private var effectiveVerbatim: Bool {
+        settings.verbatimLyrics && !settings.lowPowerMode
+    }
+
     private var blur: CGFloat {
         guard !isActive, !isSeekTarget, !isBrowsing, contrast != .increased,
-              !blurGate.suppressed else { return 0 }
+              !settings.lowPowerMode, !blurGate.suppressed else { return 0 }
         return min(3.5, CGFloat(abs(distance)) * 0.65)
     }
 
     private var glows: Bool {
-        isActive && !(settings.verbatimLyrics && line.words?.isEmpty == false)
+        isActive && !(effectiveVerbatim && line.words?.isEmpty == false)
     }
 
     private var annotationFont: Font {
@@ -851,7 +888,7 @@ private struct AppleMusicLyricRow: View, Equatable {
         // Match iOS Callout and Title 3 at the default text size.
         let size: CGFloat = showsRomanization ? 16 : 20
         #endif
-        return .system(size: size, weight: .bold)
+        return lyricFonts.font(size: size, weight: .bold)
     }
 
     private var annotationColor: Color {
@@ -868,16 +905,23 @@ private struct AppleMusicLyricRow: View, Equatable {
         }
     }
 
+    private var isTrailing: Bool { settings.duetLyricsRightAligned && line.isTrailingAligned }
+    private var horizontalAlignment: HorizontalAlignment { isTrailing ? .trailing : .leading }
+    private var frameAlignment: Alignment { isTrailing ? .trailing : .leading }
+    private var textAlignment: TextAlignment { isTrailing ? .trailing : .leading }
+    private var nsTextAlignment: NSTextAlignment { isTrailing ? .right : .left }
+    private var scaleAnchor: UnitPoint { isTrailing ? .trailing : .leading }
+
     /// TTML background vocals: the same karaoke renderer at a smaller size,
     /// dimmer than the lead so the two parts read apart.
     @ViewBuilder
     private var backgroundVocal: some View {
         if let background = line.background {
-            VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: horizontalAlignment, spacing: 0) {
                 LyricMainText(
-                    line: background.line(id: line.id, time: line.time), isActive: isActive,
+                    line: background.line(id: line.id, time: line.time, agent: line.agent), isActive: isActive,
                     size: fontSize * 0.62, weight: .semibold,
-                    verbatim: settings.verbatimLyrics, inactiveOpacity: 1
+                    verbatim: effectiveVerbatim, alignment: nsTextAlignment, inactiveOpacity: 1
                 )
                 .opacity(0.78)
                 if settings.showLyricsTranslation, let translation = background.translation {
@@ -892,14 +936,17 @@ private struct AppleMusicLyricRow: View, Equatable {
     }
 
     var body: some View {
-        Button(action: seek) {
-            VStack(alignment: .leading, spacing: 0) {
+        Button {
+            guard Date() >= suppressNextSeekUntil else { return }
+            seek()
+        } label: {
+            VStack(alignment: horizontalAlignment, spacing: 0) {
                 romanization
                 // Keep the typesetting constant and animate a transform instead
                 // of changing the font size: wrapping stays stable on line changes.
                 LyricMainText(
                     line: line, isActive: isActive, size: fontSize, weight: .bold,
-                    verbatim: settings.verbatimLyrics, inactiveOpacity: 1
+                    verbatim: effectiveVerbatim, alignment: nsTextAlignment, inactiveOpacity: 1
                 )
                 if settings.showLyricsTranslation, let translation = line.translation {
                     Text(translation)
@@ -911,11 +958,11 @@ private struct AppleMusicLyricRow: View, Equatable {
                 backgroundVocal
             }
             .foregroundStyle(.white)
-            .multilineTextAlignment(.leading)
+            .multilineTextAlignment(textAlignment)
             .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: frameAlignment)
             .opacity(opacity)
-            .scaleEffect(isActive || isBrowsing || isSeekTarget ? 1 : 0.98, anchor: .leading)
+            .scaleEffect(isActive || isBrowsing || isSeekTarget ? 1 : 0.98, anchor: scaleAnchor)
             // A transparent shadow still costs an offscreen pass per visible row.
             // Karaoke glyphs carry their own glow; blurring the whole row again
             // on every wipe frame drops frames.
@@ -928,6 +975,29 @@ private struct AppleMusicLyricRow: View, Equatable {
             .contentShape(Rectangle())
         }
         .buttonStyle(LyricPressButtonStyle(isSeekTarget: isSeekTarget))
+        .simultaneousGesture(
+            LongPressGesture(minimumDuration: 0.45).onEnded { _ in
+                suppressNextSeekUntil = Date().addingTimeInterval(0.75)
+                #if os(iOS)
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                #endif
+                onLongPressShare()
+            }
+        )
+        #if os(macOS)
+        .contextMenu {
+            Button {
+                onLongPressShare()
+            } label: {
+                Label("选择多句生成歌词卡片", systemImage: "square.and.arrow.up")
+            }
+            Button {
+                seek()
+            } label: {
+                Label("跳转到这句歌词", systemImage: "play.fill")
+            }
+        }
+        #endif
         .accessibilityAddTraits(isActive ? [.isSelected] : [])
         .accessibilityHint("跳转到这句歌词")
         .animation(reduceMotion ? nil : .easeOut(duration: 0.35), value: isBrowsing)

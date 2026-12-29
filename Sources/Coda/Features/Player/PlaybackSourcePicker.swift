@@ -23,11 +23,18 @@ struct PlaybackSourcePicker: View {
     @Environment(\.dismiss) private var dismiss
     /// The playing file's average bitrate, in bits per second.
     @State private var currentBitrate: Int?
+    @State private var currentByteCount: Int64?
+    @State private var isQuick: Bool
+    @AppStorage(PlaybackEnhancements.sizeLabels) private var showSizes = false
+    @AppStorage(PlaybackEnhancements.automaticQueries) private var automaticQueries = false
     /// The song's downloaded copies, best tier first.
     @State private var downloads: [LocalCopy] = []
     /// The song's copy in the playback cache.
     @State private var cached: LocalCopy?
     @State private var localLoaded = false
+    /// 插件供流源（foreignSongs 插件，例如 Apple Music 换区版）的 id，
+    /// 只装可用且不是这首歌自己平台的那些；panel 里要它们常驻。
+    @State private var foreignSourceIDs: [AudioSourceID] = []
 
     private enum OfficialState: Equatable {
         case loading, loaded, failed(String)
@@ -62,8 +69,9 @@ struct PlaybackSourcePicker: View {
         var cachedQuality: AudioQuality? = nil
     }
 
-    init(track: Track) {
+    init(track: Track, startsWithQuickQuality: Bool = false) {
         self.track = track
+        _isQuick = State(initialValue: startsWithQuickQuality)
         _search = StateObject(wrappedValue: DownloadSourceSearch(track: track))
     }
 
@@ -81,34 +89,15 @@ struct PlaybackSourcePicker: View {
                     }
                     .padding(.vertical, 2)
                 }
-                // Without a custom source the mode has nothing to choose
-                // between; it stays only to undo a third-party-only setting.
-                if hasCustomSources || settings.playbackSourceMode == .custom {
-                    PlaybackSourceModeSection()
-                }
-                PlaybackQualitySection()
-                Section {
-                    Button { if let best { apply(best) } } label: {
-                        SourceOptionLabel(title: String(localized: "切换到最佳音源"), detail: bestDescription,
-                                          isLoading: isComparing && best == nil, isAvailable: best != nil && !isPlaying(best))
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(best == nil || isPlaying(best))
-                } footer: {
-                    Text(bestFooter)
-                }
-                localSection
-                officialSection
-                ForEach(platformIDs, id: \.self) { id in platformSection(id) }
-                if hasCustomSources {
-                    CustomSourceSections(search: search, bestPin: bestPin, currentPin: currentPin) { pin, _ in
-                        choose(.custom(pin))
-                    }
+                if isQuick {
+                    quickSections
+                } else {
+                    allSections
                 }
             }
             .pageFormRows()
             .pageFormStyle()
-            .navigationTitle("音源优选")
+            .navigationTitle(isQuick ? String(localized: "当前音质") : String(localized: "音源优选"))
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
@@ -116,7 +105,7 @@ struct PlaybackSourcePicker: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") { dismiss() }
                 }
-                if hasCustomSources {
+                if !isQuick, hasCustomSources {
                     ToolbarItem(placement: .primaryAction) {
                         Button { search.start() } label: { Label("查询其余", systemImage: "magnifyingglass") }
                             .disabled(search.isSearching || !search.hasUnasked)
@@ -134,14 +123,105 @@ struct PlaybackSourcePicker: View {
             }
         }
         #if os(macOS)
-        .frame(minWidth: 520, idealWidth: 560, minHeight: 560, idealHeight: 680)
+        .frame(minWidth: 520, idealWidth: 560, minHeight: isQuick ? 360 : 560, idealHeight: isQuick ? 440 : 680)
+        #else
+        .presentationDetents(isQuick ? [.medium, .large] : [.large])
         #endif
-        .task { reloadOfficial() }
+        .task(id: isQuick) {
+            if isQuick {
+                if player.playsCachedCopy || player.playsDownloadedCopy || currentPin != nil { return }
+                if let source = player.currentExternalSourceID {
+                    await loadPlatforms(ids: [source])
+                } else {
+                    await loadOfficial()
+                }
+            } else {
+                if automaticQueries, settings.enhancedFeaturesEnabled, hasCustomSources, DownloadManager.shared.network.connected {
+                    search.start()
+                }
+                await loadForeignSourceIDs()
+                guard !Task.isCancelled else { return }
+                async let primary: Void = loadOfficial()
+                async let others: Void = loadPlatforms(ids: platformIDs)
+                _ = await (primary, others)
+            }
+        }
         .task { await loadLocal() }
         .task(id: bitrateKey) { await measureBitrate() }
         .onDisappear { search.cancel() }
         .onChange(of: player.currentTrack?.id) { id in
             if id != track.id { dismiss() }
+        }
+    }
+
+    @ViewBuilder
+    private var allSections: some View {
+        // Without a custom source the mode has nothing to choose
+        // between; it stays only to undo a third-party-only setting.
+        if hasCustomSources || settings.playbackSourceMode == .custom {
+            PlaybackSourceModeSection()
+        }
+        PlaybackQualitySection()
+        Section {
+            Button { if let best { apply(best) } } label: {
+                SourceOptionLabel(title: String(localized: "切换到最佳音源"), detail: bestDescription,
+                                  isLoading: isComparing && best == nil, isAvailable: best != nil && !isPlaying(best))
+            }
+            .buttonStyle(.plain)
+            .disabled(best == nil || isPlaying(best))
+        } footer: {
+            Text(bestFooter)
+        }
+        localSection
+        officialSection
+        ForEach(platformIDs, id: \.self) { id in platformSection(id) }
+        if hasCustomSources {
+            CustomSourceSections(search: search, bestPin: bestPin, currentPin: currentPin) { pin, _ in
+                choose(.custom(pin))
+            }
+        }
+    }
+
+    /// Only ask the source that is playing. Expanding the same sheet starts
+    /// the normal cross-platform comparison without a second presentation.
+    @ViewBuilder
+    private var quickSections: some View {
+        if player.playsDownloadedCopy || player.playsCachedCopy {
+            localSection
+        } else if let pin = currentPin {
+            let matches = search.sources.filter { $0.id == pin.sourceID }
+                .flatMap(\.platforms).filter { $0.code == pin.platform }
+                .flatMap(\.rows).filter { row in
+                    if case .found? = row.result { return true }
+                    return false
+                }
+            Section {
+                ForEach(matches) { row in
+                    Button { choose(.custom(row.pin)) } label: {
+                        SourceOptionLabel(
+                            title: CustomSourcePin.tokenTitle(row.pin.token),
+                            detail: CustomSourceSections.detail(row.result, requested: CustomSourcePin.quality(token: row.pin.token)),
+                            isCurrent: row.pin == pin)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(row.pin == pin)
+                }
+                if matches.isEmpty { Text("暂时没有已查到的其他档位").foregroundStyle(.secondary) }
+            } header: {
+                Text(pin.sourceName)
+            }
+        } else if let source = player.currentExternalSourceID {
+            platformSection(source)
+        } else {
+            officialSection
+        }
+        Section {
+            Button { isQuick = false } label: {
+                Label("切换音源", systemImage: "arrow.triangle.2.circlepath")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityIdentifier("showAllPlaybackSources")
         }
     }
 
@@ -167,7 +247,8 @@ struct PlaybackSourcePicker: View {
         let shown = current ? checkedAgainstPlayback(copy.option) : copy.option
         return Button { if !current { choose(choice) } } label: {
             SourceOptionLabel(title: copy.option.title,
-                              detail: current ? copy.detail + " · " + String(localized: "正在播放") : copy.detail,
+                              detail: sizedDetail(current ? copy.detail + " · " + String(localized: "正在播放") : copy.detail,
+                                                  option: copy.option, current: current),
                               warning: shown.warning, isBest: self.best == best, isCurrent: current)
         }
         .buttonStyle(.plain)
@@ -193,7 +274,8 @@ struct PlaybackSourcePicker: View {
                 let identity = file.descriptor.identity
                 guard let reported = AudioQualityCheck.localLevel(url: file.url, reported: identity.quality)
                         .flatMap(AudioQuality.init(rawValue:)) else { return nil }
-                let option = AudioQualityOption.unifiedLocal(url: file.url, quality: reported, duration: file.descriptor.duration)
+                var option = AudioQualityOption.unifiedLocal(url: file.url, quality: reported, duration: file.descriptor.duration)
+                option.byteCount = (try? file.url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init)
                 let detail = String(localized: "已下载") + " · " + identity.format.rawValue.uppercased()
                 return LocalCopy(id: identity.id, option: option, detail: detail)
             }
@@ -201,9 +283,10 @@ struct PlaybackSourcePicker: View {
                 let metadata = entry.metadata
                 guard let quality = AudioQualityCheck.localLevel(url: entry.fileURL, reported: metadata.servedQuality)
                         .flatMap(AudioQuality.init(rawValue:)) else { return nil }
-                let option = metadata.servedBitrate.map {
+                var option = metadata.servedBitrate.map {
                     AudioQualityOption(quality: quality, title: AudioQualityOption.unifiedTitle(quality: quality, bitrate: Double($0)))
                 } ?? AudioQualityOption.unifiedLocal(url: entry.fileURL, quality: quality, duration: track.duration)
+                option.byteCount = (try? entry.fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init)
                 // A custom source's file names its script and platform.
                 let from: String
                 switch metadata.source {
@@ -262,10 +345,11 @@ struct PlaybackSourcePicker: View {
                     let shown = current ? checkedAgainstPlayback(option) : option
                     Button { chooseOfficial(option.quality) } label: {
                         SourceOptionLabel(title: option.title,
-                                          detail: rowDetail(isPreferred(option.quality) ? String(localized: "期望音质") : "",
-                                                            cached: isCached(.netease, option.quality)),
+                                          detail: sizedDetail(rowDetail(isPreferred(option.quality) ? String(localized: "期望音质") : "",
+                                                                        cached: isCached(.netease, option.quality)),
+                                                              option: option, current: current),
                                           warning: shown.warning, isAvailable: option.isPlayable || current,
-                                          isBest: best == .official(option.quality), isCurrent: current)
+                                          isBest: !isQuick && best == .official(option.quality), isCurrent: current)
                     }
                     .buttonStyle(.plain)
                     .disabled(!option.isPlayable)
@@ -279,16 +363,32 @@ struct PlaybackSourcePicker: View {
     }
 
     /// The other platforms playback may use: every enabled platform but the
-    /// song's own, plus the one serving the song if it has since been switched off.
+    /// song's own, plus enabled foreign-songs plugin sources, plus the one
+    /// serving the song if it has since been switched off.
     private var platformIDs: [AudioSourceID] {
         var ids = aggregate.browsingProviders
             .filter { $0 != track.provider }
             .compactMap(AudioSourceID.init(platform:))
+        // 插件供流的平台（Apple Music 换区版这类 foreignSongs 插件）常驻：
+        // 它没有账号、也不在浏览平台里，以前只有“这首歌正由它供流”时才临时补一行，
+        // 一切歌就没了。这里改成插件被启用且可用就一直列出来。
+        for id in foreignSourceIDs where !ids.contains(id) { ids.append(id) }
         if isCurrentTrack, let serving = player.currentExternalSourceID, !serving.isImported,
            serving.platform != track.provider, !ids.contains(serving) {
             ids.append(serving)
         }
         return ids
+    }
+
+    /// 已启用的插件供流源，排除这首歌自己的平台，免得同一平台两个区块。
+    private func loadForeignSourceIDs() async {
+        let sources = await MainActor.run { PluginManager.shared.foreignAudioSources }
+        var ids: [AudioSourceID] = []
+        for source in sources where source.id != AudioSourceID(platform: track.provider) {
+            if await source.isAvailable() { ids.append(source.id) }
+        }
+        guard !Task.isCancelled else { return }
+        foreignSourceIDs = ids
     }
 
     /// One platform's tiers for this song; picking one plays that platform's stream.
@@ -313,17 +413,19 @@ struct PlaybackSourcePicker: View {
                     let shown = current ? checkedAgainstPlayback(option) : option
                     Button { if !current { choose(.platform(id, option.quality)) } } label: {
                         SourceOptionLabel(title: option.title,
-                                          detail: rowDetail(current ? String(localized: "正在播放") : "",
-                                                            cached: isCached(.external(id.displayName), option.quality)),
+                                          detail: sizedDetail(rowDetail(current ? String(localized: "正在播放") : "",
+                                                                        cached: isCached(.external(id.displayName), option.quality)),
+                                                              option: option, current: current),
                                           warning: shown.warning, isAvailable: option.isPlayable || current,
-                                          isBest: best == .platform(id, option.quality), isCurrent: current)
+                                          isBest: !isQuick && best == .platform(id, option.quality), isCurrent: current)
                     }
                     .buttonStyle(.plain)
                     .disabled(!option.isPlayable)
                 }
             }
         } header: {
-            if let platform = id.platform {
+            // 插件供流源通常没有账号，别写成“未登录”，直接标平台名。
+            if let platform = id.platform, aggregate.userID(of: platform) != nil || platform == track.provider {
                 PlaybackSourceAccountHeader(provider: platform)
             } else {
                 Text(id.displayName)
@@ -342,7 +444,8 @@ struct PlaybackSourcePicker: View {
                 if let title = player.externalQualityTitle {
                     // Retitled as it plays; what the check found stays.
                     let found = options[index]
-                    options[index] = AudioQualityOption(quality: served, title: title, actual: found.actual,
+                    options[index] = AudioQualityOption(quality: served, title: title, byteCount: found.byteCount,
+                                                        bitrate: found.bitrate, actual: found.actual,
                                                         actualTitle: found.actualTitle, restriction: found.restriction)
                 }
             } else {
@@ -364,22 +467,22 @@ struct PlaybackSourcePicker: View {
         return servedQuality == quality
     }
 
-    private func loadPlatforms() async {
-        let ids = platformIDs
+    private func loadPlatforms(ids: [AudioSourceID]) async {
         platforms = Dictionary(uniqueKeysWithValues: ids.map { ($0, PlatformState.loading) })
-        await withTaskGroup(of: (AudioSourceID, PlatformState).self) { group in
+        struct PlatformResult { let id: AudioSourceID; let state: PlatformState }
+        await withTaskGroup(of: PlatformResult.self) { group in
             for id in ids {
                 group.addTask {
                     do {
-                        return (id, .loaded(try await AudioSourceResolver.qualityOptions(for: track, source: id)))
+                        return PlatformResult(id: id, state: .loaded(try await AudioSourceResolver.qualityOptions(for: track, source: id)))
                     } catch {
-                        return (id, .restricted(error.localizedDescription))
+                        return PlatformResult(id: id, state: .restricted(error.localizedDescription))
                     }
                 }
             }
-            for await (id, state) in group {
+            for await item in group {
                 guard !Task.isCancelled else { return }
-                platforms[id] = state
+                platforms[item.id] = item.state
             }
         }
     }
@@ -444,7 +547,10 @@ struct PlaybackSourcePicker: View {
     private var hasCustomSources: Bool { customSources.hasEnabledSources }
 
     private var bestFooter: String {
-        hasCustomSources
+        if hasCustomSources, automaticQueries {
+            return String(localized: "比对本地文件、已启用平台和自定义音源。已开启自动查询，同档优先本地。")
+        }
+        return hasCustomSources
             ? String(localized: "比对本地文件、各已启用平台与已查到的自定义音源结果，切换到音质最高的一个，只影响当前歌曲；音质相同时优先本地文件。自定义音源不会自动发出请求，可点右上角「查询其余」补全。")
             : String(localized: "比对本地文件与各已启用平台的结果，切换到音质最高的一个，只影响当前歌曲。音质相同时优先本地文件。")
     }
@@ -473,23 +579,37 @@ struct PlaybackSourcePicker: View {
 
     private func measureBitrate() async {
         currentBitrate = nil
+        currentByteCount = nil
         guard isCurrentTrack, !player.isSwitchingAudioQuality, let url = player.currentAudioURL else { return }
         let duration = player.duration > 0 ? player.duration : track.duration
         // The size the source's first bytes told, without asking the server again.
-        if let pin = currentPin, duration > 0,
-           let bytes = CustomSourceResults.shared.found(AudioSourceQuery(track: track), pin)?.byteCount, bytes > 0 {
-            currentBitrate = Int((Double(bytes) * 8 / duration).rounded())
-            return
+        let known = currentPin.flatMap { CustomSourceResults.shared.found(AudioSourceQuery(track: track), $0)?.byteCount }
+        let size: Int64?
+        if let known, known > 0 { size = known }
+        else { size = await PlaybackBitrate.byteCount(of: url) }
+        guard !Task.isCancelled, let size, size > 0 else { return }
+        currentByteCount = size
+        if duration.isFinite, duration > 0 {
+            currentBitrate = Int(exactly: (Double(size) * 8 / duration).rounded())
         }
-        let measured = await PlaybackBitrate.average(of: url, duration: duration)
-        guard !Task.isCancelled else { return }
-        currentBitrate = measured
+    }
+
+    private func sizedDetail(_ detail: String, option: AudioQualityOption, current: Bool) -> String {
+        guard showSizes, option.isPlayable else { return detail }
+        var item = option
+        if current, let currentByteCount { item.byteCount = currentByteCount }
+        guard let size = item.fileSizeText(duration: track.duration) else { return detail }
+        return detail.isEmpty ? size : detail + " · " + size
     }
 
     private var currentDescription: String {
         guard isCurrentTrack else { return "" }
         var quality = servedQuality.map { AudioQualityOption.unifiedTitle(quality: $0) } ?? String(localized: "未知音质")
         if let currentBitrate { quality += " · " + PlaybackBitrate.title(currentBitrate) }
+        if showSizes, let currentByteCount {
+            let measured = AudioQualityOption(quality: servedQuality ?? .standard, title: "", byteCount: currentByteCount)
+            quality = sizedDetail(quality, option: measured, current: true)
+        }
         if player.playsDownloadedCopy { return String(localized: "当前：已下载的文件 · \(quality)") }
         if player.playsCachedCopy { return String(localized: "当前：已缓存的文件 · \(quality)") }
         if let pin = currentPin {
@@ -600,12 +720,6 @@ struct PlaybackSourcePicker: View {
     }
 
     // MARK: - Actions
-
-    /// The platforms are asked on every open; they count against no quota.
-    private func reloadOfficial() {
-        Task { await loadOfficial() }
-        Task { await loadPlatforms() }
-    }
 
     private func apply(_ best: Best) {
         switch best {

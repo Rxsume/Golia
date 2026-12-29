@@ -2,7 +2,7 @@ name: iOS IPA (unsigned)
 
 on:
   push:
-    branches: [coda-merge, main]
+    branches: [coda91-merge, coda-merge, main]
   workflow_dispatch:
 
 permissions:

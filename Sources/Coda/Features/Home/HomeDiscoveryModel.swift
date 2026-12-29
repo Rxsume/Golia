@@ -36,6 +36,38 @@ final class HomeDiscoveryModel: ObservableObject {
         self.availableSlots = availableSlots
     }
 
+    func hydrateSnapshot(playlists: [String: [PlaylistSummary]], songs: [String: [Track]]) {
+        guard contents.isEmpty else { return }
+        var restored: [Slot: Content] = [:]
+        for (raw, items) in playlists where !items.isEmpty {
+            restored[Slot(rawValue: raw)] = .playlists(items)
+        }
+        for (raw, items) in songs where !items.isEmpty {
+            restored[Slot(rawValue: raw)] = .songs(items)
+        }
+        guard !restored.isEmpty else { return }
+        contents = restored
+        for slot in restored.keys {
+            loadingSlots.remove(slot)
+        }
+    }
+
+    func exportSnapshot() -> (playlists: [String: [PlaylistSummary]], songs: [String: [Track]]) {
+        var playlists: [String: [PlaylistSummary]] = [:]
+        var songs: [String: [Track]] = [:]
+        for (slot, value) in contents {
+            switch value {
+            case .playlists(let items) where !items.isEmpty:
+                playlists[slot.rawValue] = Array(items.prefix(24))
+            case .songs(let items) where !items.isEmpty:
+                songs[slot.rawValue] = Array(items.prefix(40))
+            default:
+                break
+            }
+        }
+        return (playlists, songs)
+    }
+
     func load(loggedIn: Bool, force: Bool = false, now: Date = Date()) async {
         let binding = MusicProviderContext.shared.authenticationKey
         if binding != authentication {
@@ -66,7 +98,8 @@ final class HomeDiscoveryModel: ObservableObject {
             }
         }
         let provider = MusicProviderContext.shared.current
-        await withTaskGroup(of: (Slot, Content?).self) { group in
+        struct SlotContent { let slot: Slot; let content: Content? }
+        await withTaskGroup(of: SlotContent.self) { group in
             for slot in slots where server[slot] == nil {
                 group.addTask {
                     let content: Content?
@@ -82,16 +115,16 @@ final class HomeDiscoveryModel: ObservableObject {
                             content = nil
                         }
                     }
-                    return (slot, content)
+                    return SlotContent(slot: slot, content: content)
                 }
             }
             var failures = Set<Slot>()
-            for await (slot, fresh) in group {
+            for await item in group {
                 guard !Task.isCancelled, request == token,
                       binding == MusicProviderContext.shared.authenticationKey else { continue }
-                if let fresh { contents[slot] = fresh }
-                else { failures.insert(slot); failedSlots.insert(slot) }
-                loadingSlots.remove(slot)
+                if let fresh = item.content { contents[item.slot] = fresh }
+                else { failures.insert(item.slot); failedSlots.insert(item.slot) }
+                loadingSlots.remove(item.slot)
             }
             guard !Task.isCancelled, request == token,
                   binding == MusicProviderContext.shared.authenticationKey else { return }
@@ -116,12 +149,13 @@ final class HomeDiscoveryModel: ObservableObject {
     private func fallbackRegional(needed: Bool) async -> Content? {
         guard needed else { return nil }
         let fetch = fetchSongs
-        return await withTaskGroup(of: (Int, [Track]?).self) { group in
+        struct RegionalBatch { let index: Int; let songs: [Track]? }
+        return await withTaskGroup(of: RegionalBatch.self) { group in
             for (index, area) in [7, 96, 8, 16].enumerated() {
-                group.addTask { (index, try? await fetch(area)) }
+                group.addTask { RegionalBatch(index: index, songs: try? await fetch(area)) }
             }
             var batches: [Int: [Track]] = [:]
-            for await (index, songs) in group { if let songs { batches[index] = songs } }
+            for await item in group { if let songs = item.songs { batches[item.index] = songs } }
             guard !batches.isEmpty else { return nil }
             return .songs(Self.mergeSongs((0..<4).compactMap { batches[$0] }, limit: 100))
         }

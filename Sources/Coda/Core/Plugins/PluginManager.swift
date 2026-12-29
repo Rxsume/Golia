@@ -50,6 +50,8 @@ struct InstalledPlugin: Codable, Identifiable, Hashable, Sendable {
     /// Old platforms whose saved data the user handed to this plugin.
     var legacyGrants: [String] = []
     var signedBy: String?
+    /// Absent in older registries. Only explicit opt-outs are stored, locally.
+    var disabledCapabilities: [String: Set<String>]?
 
     var id: String { manifest.id }
     var isApproved: Bool { approvedDigest == digest }
@@ -88,6 +90,12 @@ struct PluginIndex: Codable, Identifiable, Hashable, Sendable {
         var author: String?
         var url: String
         var sha256: String?
+
+        func validatePackage(_ manifest: PluginManifest) throws {
+            guard manifest.id == id, manifest.version == version else {
+                throw PluginManager.InstallError.entryMismatch
+            }
+        }
     }
 
     var url: String
@@ -99,9 +107,7 @@ struct PluginIndex: Codable, Identifiable, Hashable, Sendable {
 
 /// Installs, enables and runs plugins, and registers what they serve:
 /// platforms into `PlatformRegistry`, stream sources into `AudioSourceResolver`.
-/// Golia ships one built-in plugin index (the 插件源合集 below) so the plugin
-/// page is useful on first launch; plugins themselves still install only
-/// when the user taps 安装.
+/// Coda ships no plugin and no plugin index (docs/architecture/plugin-system.md §8).
 @MainActor
 final class PluginManager: ObservableObject {
     static let shared = PluginManager()
@@ -126,6 +132,7 @@ final class PluginManager: ObservableObject {
         case sourceTaken(String, by: String)
         case signatureMismatch
         case digestMismatch
+        case entryMismatch
         case download(String)
         case notFound
 
@@ -135,6 +142,7 @@ final class PluginManager: ObservableObject {
             case .sourceTaken(let id, let plugin): String(localized: "平台 \(id) 已由插件 \(plugin) 提供，请先卸载它")
             case .signatureMismatch: String(localized: "签名与已安装版本不符，已拒绝更新")
             case .digestMismatch: String(localized: "插件包的 SHA-256 与插件源给出的不一致")
+            case .entryMismatch: String(localized: "插件标识或版本与更新信息不符，请刷新插件源后重试")
             case .download(let message): String(localized: "下载失败：\(message)")
             case .notFound: String(localized: "没有找到这个插件")
             }
@@ -173,17 +181,16 @@ final class PluginManager: ObservableObject {
         UserDefaults.standard.dictionary(forKey: awaitingKey) as? [String: String] ?? [:]
 
     private static let registryFile = "registry.json"
-    /// Built-in plugin index （插件源合集， auto-synced): GitHub direct first,
-    /// mirror as fallback when the direct fetch fails.
-    static let builtInIndexURL = "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/index.json"
-    static let builtInIndexMirrorURL = "https://coda-plugins-bot.2849846457.workers.dev/index.json"
-    private static let builtInIndexRemovedKey = "plugins.builtInIndexRemoved"
-    /// Plugins bundled with the app and installed+enabled by default.
-    static let bundledPluginIDs = ["applemusic", "netease", "podcast", "qq"]
-    private static let bundledSeededKey = "plugins.bundledSeeded"
     private static let awaitingKey = "plugins.awaitingApproval"
     private static let trustsSyncedKey = "plugins.trustsSynced"
     private static let startingKey = "plugins.startingPlugin"
+    private static let bundledDismissedKey = "plugins.bundledDismissed"
+
+    private static let bundledInstallOrder: [String] = ["applemusic", "netease", "podcast", "qq"]
+
+    private static let defaultPluginIndexes: [(name: String, url: String)] = [
+        (name: "插件源合集（内置）", url: "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/index.json"),
+    ]
 
     private struct Registry: Codable {
         var plugins: [InstalledPlugin] = []
@@ -203,8 +210,8 @@ final class PluginManager: ObservableObject {
         let task = Task { @MainActor in
             PluginInterface.shared.install()
             load()
-            seedBuiltInIndex()
-            await seedBundledPlugins()
+            installDefaultIndexesIfNeeded()
+            installBundledPluginsIfNeeded()
             #if DEBUG
             loadDevelopmentPlugins()
             #endif
@@ -224,6 +231,126 @@ final class PluginManager: ObservableObject {
         await task.value
     }
 
+    static var bundledPluginURLs: [URL] {
+        guard !bundledInstallOrder.isEmpty, let bundle = CodaResourceBundle.current else { return [] }
+        let urls = bundle.urls(forResourcesWithExtension: "codaplugin", subdirectory: "BundledPlugins") ?? []
+        let orderIndex = Dictionary(uniqueKeysWithValues: bundledInstallOrder.enumerated().map { ($1, $0) })
+        return urls.sorted { lhs, rhs in
+            let lID = lhs.deletingPathExtension().lastPathComponent
+            let rID = rhs.deletingPathExtension().lastPathComponent
+            let lRank = orderIndex[lID] ?? Int.max
+            let rRank = orderIndex[rID] ?? Int.max
+            if lRank != rRank { return lRank < rRank }
+            return lID < rID
+        }
+    }
+
+    private func installDefaultIndexesIfNeeded() {
+        var added = false
+        for item in Self.defaultPluginIndexes where !indexes.contains(where: { $0.url == item.url }) {
+            indexes.append(PluginIndex(url: item.url, name: item.name, entries: []))
+            added = true
+        }
+        if added { save() }
+    }
+
+    /// Installs the 8 pre-audited platform plugins (NetEase, QQ, Kugou, Qishui,
+    /// Bodian, Kuwo, Spotify, YouTube Music) on first launch unless the user
+    /// explicitly uninstalled one of them.
+    func installBundledPluginsIfNeeded(forceRestore: Bool = false) {
+        if forceRestore {
+            UserDefaults.standard.removeObject(forKey: Self.bundledDismissedKey)
+        }
+        let dismissed = Set(UserDefaults.standard.stringArray(forKey: Self.bundledDismissedKey) ?? [])
+        var changed = false
+        let fileManager = FileManager.default
+        let hostVersion = SemanticVersion(PluginManifest.appVersion) == nil ? "0.1.7" : PluginManifest.appVersion
+
+        for packageURL in Self.bundledPluginURLs {
+            let expectedID = packageURL.deletingPathExtension().lastPathComponent
+            if !forceRestore && dismissed.contains(expectedID) { continue }
+            guard let data = try? Data(contentsOf: packageURL) else { continue }
+            let stagingDir = PluginDirectories.staging.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            do {
+                try fileManager.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+                defer { try? fileManager.removeItem(at: stagingDir) }
+                try PluginArchive.extract(data, to: stagingDir)
+                let manifestData = try Data(contentsOf: stagingDir.appendingPathComponent("plugin.json"))
+                let manifest = try JSONDecoder().decode(PluginManifest.self, from: manifestData)
+                try manifest.validate(hostVersion: hostVersion)
+                guard fileManager.fileExists(atPath: stagingDir.appendingPathComponent(manifest.main).path) else {
+                    continue
+                }
+                if !forceRestore && dismissed.contains(manifest.id) { continue }
+
+                // Skip already-installed plugins of same or newer version unless force-restoring missing files.
+                if let existing = plugin(manifest.id) {
+                    let existingVersion = SemanticVersion(existing.manifest.version)
+                    let bundledVersion = SemanticVersion(manifest.version)
+                    if let existingVersion, let bundledVersion, existingVersion >= bundledVersion,
+                       fileManager.fileExists(atPath: PluginDirectories.package(manifest.id).path) {
+                        continue
+                    }
+                    stop(manifest.id)
+                }
+
+                // Skip if another user-installed plugin already owns any source id.
+                let conflicts = manifest.sources.contains { src in
+                    if let other = owner(ofSource: src.id), other.id != manifest.id { return true }
+                    return false
+                }
+                if conflicts { continue }
+
+                let digest = try PluginArchive.digest(of: stagingDir)
+                let signature = PluginArchive.signature(in: stagingDir).flatMap { $0.verifies(digest: digest) ? $0 : nil }
+                let target = PluginDirectories.package(manifest.id)
+                if fileManager.fileExists(atPath: target.path) {
+                    _ = try fileManager.replaceItemAt(target, withItemAt: stagingDir)
+                } else {
+                    try fileManager.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try fileManager.moveItem(at: stagingDir, to: target)
+                }
+
+                let legacy = Array((manifest.legacy ?? [:]).keys)
+                let installed = InstalledPlugin(
+                    manifest: manifest,
+                    digest: digest,
+                    origin: .file("内置 · \(manifest.name.localized)"),
+                    installedAt: Date(),
+                    pinnedKey: signature?.publicKey,
+                    approvedDigest: digest,
+                    legacyGrants: legacy,
+                    signedBy: signature?.publicKey
+                )
+                plugins.removeAll { $0.id == manifest.id }
+                plugins.append(installed)
+                for source in manifest.sources where states[source.id] == nil || forceRestore {
+                    states[source.id] = .enabled
+                }
+                changed = true
+            } catch {
+                try? fileManager.removeItem(at: stagingDir)
+                Self.log.error("bundled plugin \(expectedID, privacy: .public) failed: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+        if changed {
+            plugins.sort { $0.manifest.name.localized.localizedStandardCompare($1.manifest.name.localized) == .orderedAscending }
+            save()
+            if isBootstrapped {
+                for plugin in plugins where plugin.isApproved && isInUse(plugin) && runtimes[plugin.id] == nil {
+                    start(plugin.id)
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func restoreBundledPlugins() async {
+        installBundledPluginsIfNeeded(forceRestore: true)
+        installDefaultIndexesIfNeeded()
+        RunLog.info(.plugin, "已恢复并启用内置 8 平台插件")
+    }
+
     private func load() {
         let url = PluginDirectories.packages.appendingPathComponent(Self.registryFile)
         guard let data = try? Data(contentsOf: url), let registry = try? JSONDecoder().decode(Registry.self, from: data) else { return }
@@ -237,51 +364,6 @@ final class PluginManager: ObservableObject {
         let registry = Registry(plugins: plugins.filter { !$0.isDevelopment }, states: states, indexes: indexes)
         guard let data = try? JSONEncoder().encode(registry) else { return }
         try? data.write(to: PluginDirectories.packages.appendingPathComponent(Self.registryFile), options: .atomic)
-    }
-
-    /// The built-in 插件源合集 index, present unless the user removed it.
-    private func seedBuiltInIndex() {
-        guard !UserDefaults.standard.bool(forKey: Self.builtInIndexRemovedKey),
-              !indexes.contains(where: { $0.url == Self.builtInIndexURL || $0.url == Self.builtInIndexMirrorURL })
-        else { return }
-        indexes.insert(PluginIndex(url: Self.builtInIndexURL, name: "插件源合集（内置）", entries: []), at: 0)
-        save()
-        Task { await refreshIndexes() }
-    }
-
-    /// Installs and enables the bundled default plugins once. Each id is
-    /// seeded a single time: uninstalling one later does not bring it back.
-    private func seedBundledPlugins() async {
-        var seeded = Set(UserDefaults.standard.stringArray(forKey: Self.bundledSeededKey) ?? [])
-        var changed = false
-        for id in Self.bundledPluginIDs where !seeded.contains(id) {
-            seeded.insert(id)
-            changed = true
-            guard plugin(id) == nil, let data = Self.bundledPluginData(id) else { continue }
-            do {
-                let staged = try await stage(data, origin: .index(index: Self.builtInIndexURL,
-                                                                   url: "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/plugins/\(id).codaplugin"))
-                let installed = try install(staged)
-                approve(installed.id, legacy: Array(installed.manifest.legacy?.keys ?? [:].keys))
-                RunLog.info(.plugin, "已默认安装插件 \(installed.manifest.name.localized)")
-            } catch {
-                Self.log.error("bundled plugin \(id, privacy: .public) seed failed: \(error.localizedDescription, privacy: .public)")
-            }
-        }
-        if changed { UserDefaults.standard.set(Array(seeded), forKey: Self.bundledSeededKey) }
-    }
-
-    private nonisolated static func bundledPluginData(_ id: String) -> Data? {
-        let bundles = [Bundle.main.url(forResource: "Coda_CodaCore", withExtension: "bundle")
-                        .flatMap(Bundle.init(url:)), Bundle.main].compactMap { $0 }
-        for bundle in bundles {
-            if let url = bundle.url(forResource: id, withExtension: "codaplugin", subdirectory: "BundledPlugins")
-                ?? bundle.url(forResource: id, withExtension: "codaplugin"),
-               let data = try? Data(contentsOf: url) {
-                return data
-            }
-        }
-        return nil
     }
 
     func plugin(_ id: String) -> InstalledPlugin? { plugins.first { $0.id == id } }
@@ -378,12 +460,17 @@ final class PluginManager: ObservableObject {
 
     @discardableResult
     func start(_ id: String) -> Task<Void, Never>? {
-        guard let plugin = plugin(id), plugin.isApproved, runtimes[id] == nil else { return nil }
+        guard let plugin = plugin(id), plugin.isApproved, isInUse(plugin), runtimes[id] == nil else { return nil }
         let directory = plugin.isDevelopment ? developmentDirectory(of: plugin) : PluginDirectories.package(id)
         let runtime = PluginRuntime(manifest: plugin.manifest, directory: directory, dataDirectory: PluginDirectories.data(id),
                                     legacyKeys: plugin.legacyKeys)
-        runtime.onRegistration = { [weak self] source, registration in
-            Task { @MainActor in self?.registered(source, registration, plugin: id) }
+        runtime.updateAccess(plugin.runtimeAccess(states: states))
+        runtime.onRegistration = { [weak self, weak runtime] source, _ in
+            Task { @MainActor in
+                // A queued callback may arrive after a switch or package update.
+                guard let self, let runtime, self.runtimes[id] === runtime else { return }
+                self.registered(source, plugin: id)
+            }
         }
         runtime.onLog = { [weak self] level, message in
             Task { @MainActor in self?.record(id, level, message) }
@@ -395,12 +482,13 @@ final class PluginManager: ObservableObject {
         return Task {
             do {
                 try await runtime.start()
-                Self.markStarting(id, false)
                 guard runtimes[id] === runtime else { return }
+                Self.markStarting(id, false)
                 statuses[id] = .running
                 // Registrations made during activation arrive before this.
-                for (source, registration) in runtime.sourceRegistrations { registered(source, registration, plugin: id) }
+                for source in runtime.sourceRegistrations.keys { registered(source, plugin: id) }
             } catch {
+                guard runtimes[id] === runtime else { return }
                 Self.markStarting(id, false)
                 let message = (error as? PluginError)?.message ?? error.localizedDescription
                 record(id, "error", message)
@@ -418,6 +506,8 @@ final class PluginManager: ObservableObject {
 
     func stop(_ id: String) {
         guard let runtime = runtimes.removeValue(forKey: id) else { return }
+        if statuses[id] == .starting { Self.markStarting(id, false) }
+        runtime.updateAccess(.init(inactive: Set(runtime.manifest.sources.map(\.id))))
         for source in runtime.manifest.sources {
             if platforms.removeValue(forKey: source.id) != nil, let provider = MusicProvider(rawValue: source.id) {
                 PlatformRegistry.unregister(provider)
@@ -434,12 +524,13 @@ final class PluginManager: ObservableObject {
         start(id)
     }
 
-    private func registered(_ source: String, _ registration: PluginSourceRegistration, plugin id: String) {
+    private func registered(_ source: String, plugin id: String) {
         guard let runtime = runtimes[id], let manifestSource = runtime.manifest.sources.first(where: { $0.id == source }),
+              let registration = runtime.sourceRegistrations[source],
               let provider = MusicProvider(rawValue: source) else { return }
         let foreign = registration.value("playback.audio@1", "foreignSongs")?.bool == true
-        let isSourceOnly = registration.capabilities.keys.allSatisfy { $0 == "playback.audio@1" || $0 == "lyrics@1" || $0.hasPrefix("x.") }
-        if foreign || isSourceOnly {
+        let isSourceOnly = runtime.isSourceOnly(source)
+        if (foreign || isSourceOnly), registration.has("playback.audio@1", "getAudioSource") {
             foreignSources[source] = ScriptAudioSource(runtime: runtime, sourceID: source, mode: .foreign)
         } else if state(of: source) == .matchOnly, registration.has("search@1", "searchSongs"),
                   registration.has("playback.audio@1", "getAudioSource") {
@@ -448,7 +539,8 @@ final class PluginManager: ObservableObject {
         } else {
             foreignSources[source] = nil
         }
-        if isSourceOnly {
+        if isSourceOnly || state(of: source) == .disabled {
+            if platforms.removeValue(forKey: source) != nil { PlatformRegistry.unregister(provider) }
             refreshLyricProviders()
             return
         }
@@ -477,6 +569,7 @@ final class PluginManager: ObservableObject {
     }
 
     private func record(_ id: String, _ level: String, _ message: String) {
+        guard HostFeature.diagnostics.enabled() else { return }
         var entries = LogStore.shared.entriesByPlugin[id] ?? []
         entries.append(LogEntry(date: Date(), level: level, message: String(message.prefix(2000))))
         if entries.count > 100 { entries.removeFirst(entries.count - 100) }
@@ -515,11 +608,25 @@ final class PluginManager: ObservableObject {
         guard plugin.isApproved else { return }
         if runtimes[plugin.id] == nil {
             start(plugin.id)
-        } else if let runtime = runtimes[plugin.id], let registration = runtime.sourceRegistrations[source] {
-            if state != .enabled, let provider = MusicProvider(rawValue: source), platforms[source] != nil {
-                PlatformRegistry.unregister(provider)
-            }
-            registered(source, registration, plugin: plugin.id)
+        } else if let runtime = runtimes[plugin.id] {
+            runtime.updateAccess(plugin.runtimeAccess(states: states))
+            registered(source, plugin: plugin.id)
+        }
+    }
+
+    /// Apply immediately without restarting the plugin or touching its session.
+    func setCapability(_ capability: String, enabled: Bool, source: String, pluginID: String) {
+        guard let index = plugins.firstIndex(where: { $0.id == pluginID }), plugins[index].isApproved,
+              let declaration = plugins[index].manifest.sources.first(where: { $0.id == source }),
+              declaration.controllableCapabilities.contains(capability),
+              plugins[index].allowsCapability(capability, source: source) != enabled else { return }
+        plugins[index].setCapability(capability, enabled: enabled, source: source)
+        save()
+        guard let runtime = runtimes[pluginID] else { return }
+        runtime.updateAccess(plugins[index].runtimeAccess(states: states))
+        registered(source, plugin: pluginID)
+        if enabled, capability == "auth@1", state(of: source) == .enabled, let provider = MusicProvider(rawValue: source) {
+            MusicAccountManager.shared.restoreSession(onArrivalOf: provider)
         }
     }
 
@@ -531,7 +638,8 @@ final class PluginManager: ObservableObject {
         plugins[index].approvedDigest = plugins[index].digest
         setAwaitingApproval(id, nil)
         plugins[index].legacyGrants = legacy.filter { plugins[index].manifest.legacy?[$0] != nil }
-        for source in plugins[index].manifest.sources where states[source.id] == nil || states[source.id] == .disabled {
+        // Re-approving changed content must not re-enable a source the user stopped.
+        for source in plugins[index].manifest.sources where states[source.id] == nil {
             states[source.id] = .enabled
         }
         save()
@@ -592,7 +700,8 @@ final class PluginManager: ObservableObject {
         var installed = InstalledPlugin(manifest: staged.manifest, digest: staged.digest, origin: staged.origin, installedAt: Date(),
                                         pinnedKey: staged.replacing?.pinnedKey ?? staged.signature?.publicKey,
                                         approvedDigest: staged.replacing?.approvedDigest, legacyGrants: staged.replacing?.legacyGrants ?? [],
-                                        signedBy: staged.signature?.publicKey)
+                                        signedBy: staged.signature?.publicKey,
+                                        disabledCapabilities: plugin(id)?.disabledCapabilities)
         if !installed.isApproved { installed.approvedDigest = staged.replacing?.approvedDigest }
         plugins.removeAll { $0.id == id }
         plugins.append(installed)
@@ -626,6 +735,18 @@ final class PluginManager: ObservableObject {
         return try await stage(try Data(contentsOf: url), origin: .file(url.lastPathComponent))
     }
 
+    /// A stale index may point at a different version even when it omits a digest.
+    func stage(_ entry: PluginIndex.Entry, from index: PluginIndex?) async throws -> StagedPlugin {
+        let staged = try await stage(remote: entry.url, expectedSHA256: entry.sha256, index: index?.name)
+        do {
+            try entry.validatePackage(staged.manifest)
+            return staged
+        } catch {
+            discard(staged)
+            throw error
+        }
+    }
+
     func stage(remote address: String, expectedSHA256: String? = nil, index: String? = nil) async throws -> StagedPlugin {
         guard let url = URL(string: address.trimmingCharacters(in: .whitespacesAndNewlines)), url.scheme == "https" else {
             throw InstallError.download(String(localized: "只支持 https 地址"))
@@ -653,6 +774,11 @@ final class PluginManager: ObservableObject {
         stop(id)
         guard let plugin = plugin(id) else { return }
         if !synced, !plugin.isDevelopment { SyncService.shared.recordRemoval(id, from: .plugins) }
+        if !synced, Self.bundledInstallOrder.contains(id) {
+            var dismissed = Set(UserDefaults.standard.stringArray(forKey: Self.bundledDismissedKey) ?? [])
+            dismissed.insert(id)
+            UserDefaults.standard.set(Array(dismissed), forKey: Self.bundledDismissedKey)
+        }
         setAwaitingApproval(id, nil)
         for source in plugin.manifest.sources { states[source.id] = nil }
         plugins.removeAll { $0.id == id }
@@ -689,10 +815,6 @@ final class PluginManager: ObservableObject {
     }
 
     func removeIndex(_ url: String, synced: Bool = false) {
-        // Removing the built-in index sticks: it is not re-seeded next launch.
-        if url == Self.builtInIndexURL || url == Self.builtInIndexMirrorURL {
-            UserDefaults.standard.set(true, forKey: Self.builtInIndexRemovedKey)
-        }
         if !synced { SyncService.shared.recordRemoval(SyncedPlugin.indexID(url), from: .plugins) }
         indexes.removeAll { $0.url == url }
         save()
@@ -703,13 +825,11 @@ final class PluginManager: ObservableObject {
         for index in indexes {
             guard let url = URL(string: index.url) else { continue }
             var fresh = try? await Self.fetchIndex(url)
-            // Built-in index: fall back to the mirror when GitHub is slow or
-            // unreachable, keeping the direct URL as the index identity.
-            if fresh == nil, index.url == Self.builtInIndexURL,
-               let mirror = URL(string: Self.builtInIndexMirrorURL),
-               var mirrored = try? await Self.fetchIndex(mirror) {
-                mirrored.url = index.url
-                fresh = mirrored
+            if fresh == nil, index.url == "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/index.json",
+               let mirror = URL(string: "https://coda-plugins-bot.2849846457.workers.dev/index.json"),
+               let mirrored = try? await Self.fetchIndex(mirror) {
+                // Keep the direct URL as identity so the source is not duplicated.
+                fresh = PluginIndex(url: index.url, name: mirrored.name, entries: mirrored.entries, fetchedAt: Date())
             }
             guard let fresh else { continue }
             if let position = indexes.firstIndex(where: { $0.url == index.url }) { indexes[position] = fresh }

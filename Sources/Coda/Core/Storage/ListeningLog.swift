@@ -36,7 +36,12 @@ struct ListeningDevice: Codable, Hashable, Identifiable {
     var name: String
     var kind: Kind
 
+    var isImportedSource: Bool {
+        id.hasPrefix(ListeningLog.importedDevicePrefix)
+    }
+
     var icon: String {
+        if isImportedSource { return "square.and.arrow.down.on.square" }
         switch kind {
         case .mac: return "laptopcomputer"
         case .iPhone: return "iphone"
@@ -111,6 +116,8 @@ final class ListeningLog: ObservableObject {
                                      device: .current)
     /// Shorter listens are skips: not kept at all.
     nonisolated static let minimumSeconds: TimeInterval = 5
+    /// Virtual device ID prefix for external platform / file imported snapshots.
+    nonisolated static let importedDevicePrefix = "import-"
 
     private enum Operation {
         case upsert(ListeningEvent, Track)
@@ -229,7 +236,110 @@ final class ListeningLog: ObservableObject {
         return snapshot
     }
 
+    /// Merges an external imported platform or file snapshot into `others[snapshot.device.id]`
+    /// without ever touching this device's own recording (`own`), preserving historical events
+    /// across re-syncs while deduplicating by deterministic event UUID.
+    @discardableResult
+    func upsertExternalSnapshot(_ incoming: ListeningLogSnapshot) async -> ListeningLogSnapshot {
+        await load()
+        guard incoming.device.id != device.id else { return own }
+        var merged = others[incoming.device.id] ?? ListeningLogSnapshot(
+            device: incoming.device,
+            updatedAt: incoming.updatedAt,
+            tracks: [],
+            events: []
+        )
+        merged.device = incoming.device
+        merged.updatedAt = max(merged.updatedAt, incoming.updatedAt)
+
+        var tracksByID: [Int: Track] = Dictionary(uniqueKeysWithValues: merged.tracks.map { ($0.id, $0) })
+        for track in incoming.tracks {
+            tracksByID[track.id] = track
+        }
+        var eventsByID: [UUID: ListeningEvent] = Dictionary(uniqueKeysWithValues: merged.events.map { ($0.id, $0) })
+        for event in incoming.events where event.seconds >= Self.minimumSeconds {
+            if let existing = eventsByID[event.id], existing.seconds >= event.seconds { continue }
+            eventsByID[event.id] = event
+        }
+        merged.tracks = Array(tracksByID.values)
+        merged.events = eventsByID.values.sorted { $0.startedAt < $1.startedAt }
+
+        others[merged.device.id] = merged
+        merged.tracks.forEach { PlatformCatalogStore.shared.restore($0) }
+        publish()
+
+        if let data = try? merged.encoded() {
+            let file = directory.appendingPathComponent(merged.fileName)
+            let previous = writing
+            writing = Task.detached(priority: .utility) {
+                await previous?.value
+                Self.write(data, to: file)
+            }
+        }
+        return merged
+    }
+
+    /// Removes one imported virtual device snapshot from memory and disk without affecting local stats.
+    func removeExternalSnapshot(deviceID: String) async {
+        await load()
+        guard deviceID != device.id, let removed = others.removeValue(forKey: deviceID) else { return }
+        publish()
+        let file = directory.appendingPathComponent(removed.fileName)
+        let previous = writing
+        writing = Task.detached(priority: .utility) {
+            await previous?.value
+            try? FileManager.default.removeItem(at: file)
+        }
+    }
+
     func waitForPendingWrites() async { await writing?.value }
+
+    // MARK: - Quick KPI summaries (for unified Listening Report)
+
+    func todaySeconds(now: Date = .now, calendar: Calendar = .current) -> TimeInterval {
+        let start = calendar.startOfDay(for: now)
+        return events.reduce(0) { sum, event in
+            event.startedAt >= start ? sum + event.seconds : sum
+        }
+    }
+
+    func trailingDaysSeconds(days: Int, now: Date = .now, calendar: Calendar = .current) -> TimeInterval {
+        let clamped = max(1, days)
+        let todayStart = calendar.startOfDay(for: now)
+        guard let cutoff = calendar.date(byAdding: .day, value: -(clamped - 1), to: todayStart) else { return 0 }
+        return events.reduce(0) { sum, event in
+            event.startedAt >= cutoff ? sum + event.seconds : sum
+        }
+    }
+
+    func currentStreakDays(now: Date = .now, calendar: Calendar = .current) -> Int {
+        var totalsByDay: [Date: TimeInterval] = [:]
+        for event in events {
+            totalsByDay[calendar.startOfDay(for: event.startedAt), default: 0] += event.seconds
+        }
+        let activeDays = Set(totalsByDay.filter { $0.value >= 60 }.keys)
+        guard !activeDays.isEmpty else { return 0 }
+        let today = calendar.startOfDay(for: now)
+        var cursor: Date
+        if activeDays.contains(today) {
+            cursor = today
+        } else if let yesterday = calendar.date(byAdding: .day, value: -1, to: today), activeDays.contains(yesterday) {
+            cursor = yesterday
+        } else {
+            return 0
+        }
+        var streak = 0
+        while activeDays.contains(cursor) {
+            streak += 1
+            guard let prev = calendar.date(byAdding: .day, value: -1, to: cursor) else { break }
+            cursor = prev
+        }
+        return streak
+    }
+
+    var distinctTrackCount: Int {
+        Set(events.map(\.trackID)).count
+    }
 
     // MARK: Storage
 

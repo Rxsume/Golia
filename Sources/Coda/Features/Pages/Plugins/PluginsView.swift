@@ -15,6 +15,8 @@ extension UTType {
 /// Installs from file, link or plugin index, and holds the confirmation sheet.
 @MainActor
 final class PluginInstallFlow: ObservableObject {
+    static let shared = PluginInstallFlow()
+
     private struct PendingFile {
         let fileName: String
         let payload: Result<Data, Error>
@@ -96,7 +98,7 @@ final class PluginInstallFlow: ObservableObject {
     }
 
     func install(_ entry: PluginIndex.Entry, from index: PluginIndex?) {
-        stage { try await PluginManager.shared.stage(remote: entry.url, expectedSHA256: entry.sha256, index: index?.name) }
+        stage { try await PluginManager.shared.stage(entry, from: index) }
     }
 
     func finish(_ staged: StagedPlugin, enabling: Bool, legacy: [String]) {
@@ -124,8 +126,9 @@ final class PluginInstallFlow: ObservableObject {
 /// Settings → 插件. Coda ships no plugin: everything here was added by the user.
 struct PluginsView: View {
     @ObservedObject private var manager = PluginManager.shared
-    @StateObject private var flow = PluginInstallFlow()
+    @ObservedObject private var flow = PluginInstallFlow.shared
     @StateObject private var fileImporter = FilePicker()
+    @Environment(\.openDestination) private var openDestination
 
     var body: some View {
         Form {
@@ -144,11 +147,19 @@ struct PluginsView: View {
                             .foregroundStyle(.secondary)
                     }
                     ForEach(manager.plugins) { plugin in
-                        NavigationLink {
-                            PluginDetailView(pluginID: plugin.id, flow: flow)
+                        #if os(macOS)
+                        Button {
+                            openDestination(.settings(.pluginDetail(plugin.id)))
                         } label: {
                             PluginRow(plugin: plugin)
                         }
+                        .pageFormNavigationRow()
+                        #else
+                        NavigationLink(value: Destination.settings(.pluginDetail(plugin.id))) {
+                            PluginRow(plugin: plugin)
+                        }
+                        .pageFormNavigationRow()
+                        #endif
                     }
                 }
 
@@ -158,18 +169,43 @@ struct PluginsView: View {
                                              allowsMultipleSelection: true) { [flow] in flow.importFiles($0) }
                     } label: {
                         Label("从文件安装…", systemImage: "doc.badge.plus")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
                     Button {
                         flow.link = ""
                         flow.showsLinkPrompt = true
                     } label: {
                         Label("从网址安装…", systemImage: "link.badge.plus")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
                     }
-                    NavigationLink {
-                        PluginIndexesView(flow: flow)
+                    .buttonStyle(.plain)
+                    #if os(macOS)
+                    Button {
+                        openDestination(.settings(.pluginIndexes))
                     } label: {
                         Label("插件源", systemImage: "tray.full")
                     }
+                    .pageFormNavigationRow()
+                    #else
+                    NavigationLink(value: Destination.settings(.pluginIndexes)) {
+                        Label("插件源", systemImage: "tray.full")
+                    }
+                    .pageFormNavigationRow()
+                    #endif
+                    Button {
+                        Task {
+                            await manager.restoreBundledPlugins()
+                            ToastCenter.shared.show(String(localized: "已恢复内置 8 平台插件"))
+                        }
+                    } label: {
+                        Label("恢复内置 8 平台插件", systemImage: "arrow.counterclockwise.circle")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
                     if flow.isWorking { ProgressView("正在读取插件…") }
                 }
                 .disabled(flow.isWorking)
@@ -478,13 +514,51 @@ enum PluginDescriptions {
             "explore@1": String(localized: "发现"), "mutations@1": String(localized: "收藏与编辑"), "covers@1": String(localized: "封面"),
             "coda.home@1": String(localized: "首页"), "coda.charts@1": String(localized: "排行榜"), "coda.browse@1": String(localized: "浏览"),
             "coda.comments@1": String(localized: "评论"), "coda.cloud@1": String(localized: "云盘"), "coda.stats@1": String(localized: "听歌统计"),
-            "coda.settingsSync@1": String(localized: "设置同步"),
+            "coda.settingsSync@1": String(localized: "设置同步"), "media.mv@1": String(localized: "音乐视频"),
         ]
         return ids.map { names[$0] ?? $0 }.joined(separator: "、")
     }
 }
 
 // MARK: - Detail
+
+private struct PluginCapabilitySection: View {
+    let plugin: InstalledPlugin
+    let source: PluginManifest.Source
+    @ObservedObject private var manager = PluginManager.shared
+
+    var body: some View {
+        let capabilities = source.controllableCapabilities
+        if !capabilities.isEmpty {
+            Section {
+                ForEach(capabilities, id: \.self) { capability in
+                    Toggle(isOn: Binding(
+                        get: { plugin.allowsCapability(capability, source: source.id) },
+                        set: { manager.setCapability(capability, enabled: $0, source: source.id, pluginID: plugin.id) }
+                    )) {
+                        Text(PluginDescriptions.capabilities([capability]))
+                    }
+                    .toggleStyle(.switch)
+                    .disabled(!plugin.isApproved)
+                    .accessibilityIdentifier("plugin.\(plugin.id).\(source.id).\(capability)")
+                }
+            } header: {
+                Text("\(source.name.localized) · 本机功能")
+            } footer: {
+                VStack(alignment: .leading, spacing: 4) {
+                    if manager.state(of: source.id) == .disabled {
+                        Text("来源已停用。重新启用后按这里的设置生效。")
+                    } else {
+                        Text("只控制 Coda 对这个来源的新请求。关闭登录会保留已有账号。")
+                    }
+                    Text("开关不更改插件权限。要停止整个插件，请停用它的所有来源。")
+                }
+                .font(Theme.Typography.caption)
+                .foregroundStyle(.secondary)
+            }
+        }
+    }
+}
 
 struct PluginDetailView: View {
     let pluginID: String
@@ -524,7 +598,9 @@ struct PluginDetailView: View {
                         Text(statusText(plugin))
                         Spacer()
                         if plugin.isApproved {
-                            Button("重新启动") { manager.restart(plugin.id) }.buttonStyle(.borderless)
+                            Button("重新启动") { manager.restart(plugin.id) }
+                                .buttonStyle(.borderless)
+                                .disabled(!plugin.manifest.sources.contains { manager.state(of: $0.id) != .disabled })
                         }
                     }
                     if !plugin.isApproved {
@@ -564,6 +640,10 @@ struct PluginDetailView: View {
                     Text("「只用于匹配」：不作为平台显示，只在播放其他平台的歌曲时提供音源和歌词。")
                         .font(Theme.Typography.caption)
                         .foregroundStyle(.secondary)
+                }
+
+                ForEach(plugin.manifest.sources, id: \.id) { source in
+                    PluginCapabilitySection(plugin: plugin, source: source)
                 }
 
                 Section("权限") {

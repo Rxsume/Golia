@@ -157,17 +157,8 @@ enum Theme {
             static let horizontalMargin: CGFloat = 12
             /// Spacing between mini player and tab bar in customTabInterface.
             static let barSpacing: CGFloat = 8
-            /// Bottom padding under the tab bar. Before iOS 26 the custom bar
-            /// sat 6pt off the bottom, inside the Home-indicator gesture
-            /// zone, so taps on it were swallowed by the system gesture.
-            static var bottomMargin: CGFloat {
-                #if os(iOS)
-                if #available(iOS 26.0, *) { return 6 }
-                return 16
-                #else
-                return 6
-                #endif
-            }
+            /// Bottom padding under the tab bar.
+            static let bottomMargin: CGFloat = 6
             /// Breathing margin ensuring content clears above the floating bars.
             static let extraPadding: CGFloat = 12
 

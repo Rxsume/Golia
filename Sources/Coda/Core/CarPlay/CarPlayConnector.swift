@@ -13,6 +13,9 @@ public final class CarPlayConnector: NSObject {
 
     public static let shared = CarPlayConnector()
 
+    /// Live Apple CarPlay connection state observed by iOS companion flows.
+    @Published public private(set) var isConnected = false
+
     // MARK: - State
 
     private weak var interfaceController: CPInterfaceController?
@@ -22,6 +25,7 @@ public final class CarPlayConnector: NSObject {
     private var fmTab: CPListTemplate?
     private var libraryTab: CPListTemplate?
     private weak var playbackQueueTemplate: CPListTemplate?
+    private weak var liveLyricsTemplate: CPListTemplate?
 
     private var content = CarPlayContentStore()
     private var cancellables: Set<AnyCancellable> = []
@@ -45,6 +49,8 @@ public final class CarPlayConnector: NSObject {
     /// Called when the CarPlay scene connects. Builds the root template and kicks off data loading.
     public func didConnect(interfaceController: CPInterfaceController, window: CPWindow) {
         self.interfaceController = interfaceController
+        isConnected = true
+        NotificationCenter.default.post(name: .codaCarPlayDidConnect, object: nil)
         content = CarPlayContentStore()
         cancellables.removeAll()
 
@@ -80,18 +86,8 @@ public final class CarPlayConnector: NSObject {
             }
             .store(in: &cancellables)
 
-        // Shuffle / repeat changes → rebuild those two buttons so their icons reflect the new mode.
-        // They can be toggled from the phone, the App UI or CarPlay itself, so CarPlay can't assume
-        // it is the only mutator and has to follow the published state.
-        PlayerService.shared.$shuffleEnabled
-            .dropFirst()
-            .removeDuplicates()
-            .sink { [weak self] _ in
-                self?.refreshNowPlayingButtons()
-            }
-            .store(in: &cancellables)
-
-        PlayerService.shared.$repeatMode
+        // Unified PlaybackMode changes → rebuild Now Playing mode button.
+        PlayerService.shared.$playbackMode
             .dropFirst()
             .removeDuplicates()
             .sink { [weak self] _ in
@@ -156,6 +152,25 @@ public final class CarPlayConnector: NSObject {
             }
             .store(in: &cancellables)
 
+        // Live lyrics sync for the pushed CarPlay lyrics sheet + Now Playing lyric button refresh.
+        Publishers.CombineLatest(
+            player.lyricsCursor.$activeIndex.removeDuplicates(),
+            player.$lyrics
+        )
+        .receive(on: DispatchQueue.main)
+        .sink { [weak self] _, _ in
+            self?.updateLiveLyricsTemplate()
+        }
+        .store(in: &cancellables)
+
+        NotificationCenter.default.publisher(for: .codaCarPlaySettingsChanged)
+            .merge(with: NotificationCenter.default.publisher(for: .codaEnhancedFeaturesChanged))
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.refreshNowPlayingButtons()
+            }
+            .store(in: &cancellables)
+
         // Configure the Now Playing buttons (persistent — live for the singleton's lifetime).
         configureNowPlayingButtons()
 
@@ -172,6 +187,7 @@ public final class CarPlayConnector: NSObject {
 
     /// Called when the CarPlay scene disconnects. Clears template references but doesn't stop playback.
     public func didDisconnect() {
+        isConnected = false
         CPNowPlayingTemplate.shared.remove(self)
         cancellables.removeAll()
         loadGeneration += 1
@@ -184,6 +200,7 @@ public final class CarPlayConnector: NSObject {
         fmTab = nil
         libraryTab = nil
         playbackQueueTemplate = nil
+        liveLyricsTemplate = nil
     }
 
     // MARK: - Root template
@@ -200,11 +217,11 @@ public final class CarPlayConnector: NSObject {
 
         let fm = CPListTemplate(title: "漫游", sections: [])
         fm.tabImage = UIImage(systemName: "dot.radiowaves.left.and.right")
-        fm.emptyViewTitleVariants = [String(localized: "请先登录网易云音乐")]
+        fm.emptyViewTitleVariants = [String(localized: "请先登录音乐平台")]
 
         let library = CPListTemplate(title: "我的", sections: [])
         library.tabImage = UIImage(systemName: "person.crop.circle")
-        library.emptyViewTitleVariants = [String(localized: "请先登录网易云音乐")]
+        library.emptyViewTitleVariants = [String(localized: "请先登录音乐平台")]
 
         self.recommendTab = recommend
         self.curatedTab = curated
@@ -263,14 +280,140 @@ public final class CarPlayConnector: NSObject {
         dislikeButton.isEnabled = isFMMode
 
         var buttons: [CPNowPlayingButton] = [likeButton]
+        buttons.append(makePlaylistSwitchButton())
+        buttons.append(makePlaybackModeButton(mode: player.playbackMode))
         if isFMMode {
             buttons.append(dislikeButton)
-        } else {
-            buttons.append(makeShuffleButton(enabled: player.shuffleEnabled))
-            buttons.append(makeRepeatButton(mode: player.repeatMode))
+        } else if SettingsManager.shared.enhancedFeaturesEnabled && SettingsManager.shared.carPlayNowPlayingLyricsEnabled {
+            buttons.append(makeLyricsButton())
         }
 
         CPNowPlayingTemplate.shared.updateNowPlayingButtons(buttons)
+    }
+
+    private func makePlaylistSwitchButton() -> CPNowPlayingImageButton {
+        let image = nowPlayingGlyph("music.note.list", active: PlayerService.shared.pendingPlaylistSwitch != nil)
+        return CPNowPlayingImageButton(image: image) { [weak self] _ in
+            self?.showQuickPlaylistSwitcher()
+        }
+    }
+
+    private func makePlaybackModeButton(mode: PlaybackMode) -> CPNowPlayingImageButton {
+        let image = nowPlayingGlyph(mode.symbolName, active: mode.isHighlighted)
+        return CPNowPlayingImageButton(image: image) { _ in
+            // Single-tap direct cycle avoids distracting modal picker lists while driving.
+            PlayerService.shared.cyclePlaybackModeForExternalControl()
+        }
+    }
+
+    private func showQuickPlaylistSwitcher() {
+        let player = PlayerService.shared
+        var items: [CPListItem] = []
+
+        let roamItem = CPListItem(text: "音乐漫游", detailText: "智能续播相似好歌")
+        roamItem.isPlaying = (player.playbackMode == .roaming)
+        roamItem.setImage(nowPlayingGlyph("dot.radiowaves.left.and.right", active: player.playbackMode == .roaming))
+        roamItem.handler = { [weak self] _, completion in
+            player.setPlaybackMode(.roaming, triggeredByUser: true)
+            self?.interfaceController?.popTemplate(animated: true, completion: nil)
+            completion()
+        }
+        items.append(roamItem)
+
+        let recentTracks = LocalPlaybackHistory.shared.tracks
+        let recentItem = CPListItem(text: "最近播放", detailText: "\(recentTracks.count) 首")
+        recentItem.setImage(nowPlayingGlyph("clock.fill", active: player.activePlaylist?.kind == .recent))
+        recentItem.handler = { [weak self] _, completion in
+            player.switchPlaylist(descriptor: .recent(count: recentTracks.count), tracks: recentTracks, source: .none, context: .recents, timing: .immediate)
+            self?.interfaceController?.popTemplate(animated: true, completion: nil)
+            completion()
+        }
+        items.append(recentItem)
+
+        let merged = MergedCollectionStore.shared.tracks
+        if !merged.isEmpty {
+            let favItem = CPListItem(text: "我的收藏", detailText: "\(merged.count) 首")
+            favItem.setImage(nowPlayingGlyph("heart.fill", active: player.activePlaylist?.kind == .favorites))
+            favItem.handler = { [weak self] _, completion in
+                player.switchPlaylist(descriptor: .favorites(count: merged.count), tracks: merged, source: .none, timing: .immediate)
+                self?.interfaceController?.popTemplate(animated: true, completion: nil)
+                completion()
+            }
+            items.append(favItem)
+        }
+
+        for pl in AccountStore.shared.userPlaylists.prefix(15) {
+            let item = CPListItem(text: pl.name, detailText: "\(pl.trackCount) 首")
+            item.isPlaying = (player.activePlaylist?.playlistNumericID == pl.id)
+            item.handler = { [weak self] _, completion in
+                Task { @MainActor in
+                    let ctx = PlayContext.playlist(id: pl.id, name: pl.name)
+                    if let resolved = try? await OfflineContextResolver.resolve(ctx, offline: !DownloadManager.shared.network.connected, online: {
+                        let resp = try await MusicLibrary.playlistDetail(id: pl.id)
+                        return (resp.playlist.tracks, .playlist(pl.id))
+                    }), !resolved.tracks.isEmpty {
+                        let desc = ActivePlaylistDescriptor(id: "playlist:\(pl.id)", kind: .userPlaylist, title: pl.name, trackCount: resolved.tracks.count, playlistNumericID: pl.id)
+                        player.switchPlaylist(descriptor: desc, tracks: resolved.tracks, source: resolved.source, context: ctx, timing: .immediate)
+                    }
+                    self?.interfaceController?.popTemplate(animated: true, completion: nil)
+                    completion()
+                }
+            }
+            items.append(item)
+        }
+
+        let template = CPListTemplate(title: "切换歌单", sections: [CPListSection(items: items)])
+        interfaceController?.pushTemplate(template, animated: true, completion: nil)
+    }
+
+    private func makeLyricsButton() -> CPNowPlayingImageButton {
+        let image = nowPlayingGlyph("quote.bubble.fill", active: true)
+        return CPNowPlayingImageButton(image: image) { [weak self] _ in
+            self?.showLiveLyrics()
+        }
+    }
+
+    private func showLiveLyrics() {
+        let template = CPListTemplate(title: "实时歌词", sections: makeLiveLyricsSections())
+        template.emptyViewTitleVariants = ["暂无歌词"]
+        liveLyricsTemplate = template
+        interfaceController?.pushTemplate(template, animated: true, completion: nil)
+    }
+
+    private func updateLiveLyricsTemplate() {
+        guard let template = liveLyricsTemplate else { return }
+        template.updateSections(makeLiveLyricsSections())
+    }
+
+    private func makeLiveLyricsSections() -> [CPListSection] {
+        let player = PlayerService.shared
+        guard let track = player.currentTrack else { return [] }
+        guard let lines = player.lyrics?.lines, !lines.isEmpty else {
+            let empty = CPListItem(text: track.name, detailText: "当前歌曲暂无可同步歌词")
+            empty.handler = { _, completion in completion() }
+            return [CPListSection(items: [empty])]
+        }
+
+        let active = player.lyricsCursor.activeIndex ?? 0
+        let start = max(0, active - 2)
+        let end = min(lines.count - 1, start + 11)
+        let slice = Array(start...end)
+        let items: [CPListItem] = slice.map { idx in
+            let line = lines[idx]
+            let isCurrent = idx == player.lyricsCursor.activeIndex
+            let prefix = isCurrent ? "♪ " : ""
+            let mainText = prefix + (line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "…" : line.text)
+            let detail = line.translation?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let item = CPListItem(text: mainText, detailText: detail?.isEmpty == false ? detail : nil)
+            item.isPlaying = isCurrent
+            let targetTime = line.time
+            item.handler = { _, completion in
+                PlayerService.shared.seek(to: targetTime)
+                completion()
+            }
+            return item
+        }
+        return [CPListSection(items: items, header: "\(track.name) · \(track.artistNames)", sectionIndexTitle: nil)]
     }
 
     /// A tinted `shuffle` glyph — red when shuffle is on, muted when off.
@@ -611,7 +754,7 @@ public final class CarPlayConnector: NSObject {
         let loggedIn = AccountStore.shared.isLoggedIn
         if !loggedIn {
             fmTab.updateSections([])
-            fmTab.emptyViewTitleVariants = [String(localized: "请先登录网易云音乐")]
+            fmTab.emptyViewTitleVariants = [String(localized: "请先登录音乐平台")]
             return
         }
         let player = PlayerService.shared
@@ -656,7 +799,7 @@ public final class CarPlayConnector: NSObject {
         let account = AccountStore.shared
         guard account.isLoggedIn else {
             libraryTab.updateSections([])
-            libraryTab.emptyViewTitleVariants = [String(localized: "请先登录网易云音乐")]
+            libraryTab.emptyViewTitleVariants = [String(localized: "请先登录音乐平台")]
             return
         }
         let model = CarPlayLibraryModel(

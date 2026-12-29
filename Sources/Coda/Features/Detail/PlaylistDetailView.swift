@@ -54,6 +54,7 @@ struct PlaylistDetailView: View {
     // This page only sends playback commands; individual rows observe playback.
     private let player = PlayerService.shared
     @EnvironmentObject private var account: AccountStore
+    @ObservedObject private var localFavorites = LocalFavoritesStore.shared
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.colorScheme) private var colorScheme
     @State private var showFullDescription = false
@@ -142,6 +143,12 @@ struct PlaylistDetailView: View {
         .phoneCoverFlow(title: displayedDetail?.name ?? "", tracks: model.loadedScope == account.offlineScope ? playable : [],
                         isLoading: model.isLoading, cover: displayedDetail?.coverURL, source: displayedDetail?.playSource ?? .playlist(playlistID),
                         context: displayedDetail.map { .playlist(id: playlistID, name: $0.name) })
+        .onAppear {
+            RecentCollectionHistory.shared.rememberCover(kind: .playlist, id: playlistID, coverURL: displayedDetail?.coverURL)
+        }
+        .onChange(of: displayedDetail?.coverURL) { cover in
+            RecentCollectionHistory.shared.rememberCover(kind: .playlist, id: playlistID, coverURL: cover)
+        }
         .confirmationDialog("删除歌单？", isPresented: $confirmDelete, titleVisibility: .visible) {
             Button("删除歌单", role: .destructive) { deletePlaylist() }
             Button("取消", role: .cancel) {}
@@ -184,9 +191,10 @@ struct PlaylistDetailView: View {
     }
 
     private func loadPlaylist(force: Bool = true) async {
+        if force { refreshGate.invalidate() }
         let key = "\(playlistID):\(account.offlineScope ?? "pending"):\(account.libraryRevision):\(isOffline)"
         guard let ticket = refreshGate.begin(key: key, lifetime: 300, force: force) else { return }
-        let allowNetwork = !isOffline
+        let allowNetwork = force || !isOffline
         await model.load(allowNetwork: allowNetwork,
                          summary: account.userPlaylists.first { $0.id == playlistID })
         refreshGate.finish(ticket, success: allowNetwork && model.errorMessage == nil && model.detail != nil)
@@ -247,6 +255,7 @@ struct PlaylistDetailView: View {
                             context: .playlist(id: playlistID, name: detail.name),
                             playbackQueue: playable,
                             showsLikeButton: !isLikedPlaylist,
+                            showsMoreMenu: true,
                             removableFromPlaylistID: isOwnPlaylist ? playlistID : nil,
                             onRemoved: { track in Task { await model.remove(track) } },
                             recommendationContext: recommendationContext,
@@ -279,6 +288,10 @@ struct PlaylistDetailView: View {
                 }
             }
         }
+        #if os(iOS)
+        .environment(\.hidesTopScrollEdgeGlass, usesPhoneHeader)
+        .ignoresSafeArea(edges: usesPhoneHeader ? .top : [])
+        #endif
         .id("playlistTop")
         .loadingCrossfade(model.isLoading)
         .modifier(DetailArtworkBackground(artworkURL: displayedDetail?.coverURL))
@@ -286,7 +299,39 @@ struct PlaylistDetailView: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         .scrollDismissesKeyboard(.interactively)
+        .modifier(DetailSearchOverlayModifier(enabled: usesPhoneHeader, isPresented: $showSearch, text: $model.filter, prompt: String(localized: "在歌单中搜索")))
+        .toolbar {
+            if usesPhoneHeader, let detail = displayedDetail {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        Button {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                                showSearch = true
+                            }
+                        } label: {
+                            Label("在歌单中搜索", systemImage: "magnifyingglass")
+                        }
+                        playlistMoreMenuItems(detail)
+                    } label: {
+                        Image(systemName: "ellipsis")
+                    }
+                    .tint(.primary)
+                    .accessibilityLabel("更多操作")
+                    .accessibilityIdentifier("playlistMoreActions")
+                }
+            }
+        }
         #endif
+        .sheet(isPresented: $showFullDescription) {
+            ScenePreservingScrollView {
+                Text(displayedDetail?.description ?? "")
+                    .padding(Theme.Spacing.page)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            #if os(iOS)
+            .presentationDetents([.medium, .large])
+            #endif
+        }
     }
 
     @ViewBuilder
@@ -326,76 +371,97 @@ struct PlaylistDetailView: View {
             metadataText: detail.playCount > 0
                 ? String(localized: "\(detail.trackCount) 首歌曲 · \(Formatters.playCount(detail.playCount)) 次播放")
                 : String(localized: "\(detail.trackCount) 首歌曲"),
-            filter: $model.filter, searchFocused: $searchFocused
+            filter: $model.filter, searchFocused: $searchFocused,
+            fullBleedArtwork: usesPhoneHeader,
+            showsInlineSearch: !usesPhoneHeader
         ) {
             detailActions(detail)
         }
     }
 
     private func detailActions(_ detail: PlaylistDetail, horizontalPadding: CGFloat? = nil) -> some View {
-        PlaylistPrimaryActions(
-            isSaved: detail.subscribed || isOwnPlaylist,
-            canSave: canSubscribe(detail),
+        let canCloud = canSubscribe(detail)
+        let savedLocally = localFavorites.isSaved(kind: .playlist, id: detail.id)
+        let isSaved = detail.subscribed || isOwnPlaylist || savedLocally
+        return PlaylistPrimaryActions(
+            isSaved: isSaved,
+            canSave: canCloud || !isOwnPlaylist,
             canPlay: !playable.isEmpty,
             isSaving: isSubscribing,
             onToggleSaved: { toggleSubscribe(detail) },
             onPlayAll: {
                 player.play(tracks: playable, source: detail.playSource,
-                            context: .playlist(id: playlistID, name: detail.name))
+                            context: .playlist(id: playlistID, name: detail.name),
+                            isRecommendation: recommendationContext != nil ? true : nil)
+                RecentCollectionHistory.shared.updateCover(kind: .playlist, id: playlistID, coverURL: detail.coverURL)
             },
+            onShufflePlay: {
+                player.playShuffled(tracks: playable, source: detail.playSource,
+                                    context: .playlist(id: playlistID, name: detail.name))
+                RecentCollectionHistory.shared.updateCover(kind: .playlist, id: playlistID, coverURL: detail.coverURL)
+            },
+            showsSaveInTrailingSlot: true,
             horizontalPadding: horizontalPadding
         ) {
             playlistMoreMenu(detail)
         }
     }
+
     private func playlistMoreMenu(_ detail: PlaylistDetail) -> some View {
         Menu {
-                if let description = detail.description, !description.isEmpty {
-                    Button { showFullDescription = true } label: {
-                        Label("歌单简介", systemImage: "text.alignleft")
+            #if os(iOS)
+            if usesPhoneHeader {
+                Button {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                        showSearch = true
                     }
+                } label: {
+                    Label("在歌单中搜索", systemImage: "magnifyingglass")
                 }
-                if isLikedPlaylist, provider.supports(.intelligenceList) {
-                    Button(action: startHeartbeat) { Label("心动", systemImage: "waveform.path.ecg") }
-                        .disabled(playable.isEmpty)
-                }
-            if isOwnPlaylist, !isLikedPlaylist, provider.supportsPlaylistRename {
-                Button("重命名歌单") {
-                    playlistName = detail.name
-                    showRename = true
-                }
-                .disabled(isRenaming || isDeleting)
             }
-            if isOwnPlaylist, !isLikedPlaylist, provider.supports(.playlistDeletion) {
-                Button("删除歌单", role: .destructive) { confirmDelete = true }
-                    .disabled(isDeleting)
-            }
-            Menu {
-                Picker("排序方式", selection: $model.sortOrder) {
-                    ForEach(PlaylistTrackSort.allCases, id: \.self) { order in
-                        Text(LocalizedStringKey(order.rawValue)).tag(order)
-                    }
-                }
-                .pickerStyle(.inline)
-                .labelsHidden()
-            } label: { Label("排序方式", systemImage: "arrow.up.arrow.down") }
-            DownloadCollectionButton(tracks: model.tracks, owner: "playlist:\(playlistID)", name: detail.name,
-                                     enabled: model.canDownloadAll, menuPresentation: true)
+            #endif
+            playlistMoreMenuItems(detail)
         } label: {
             PlaylistMoreLabel()
         }
-        .sheet(isPresented: $showFullDescription) {
-            ScenePreservingScrollView {
-                Text(detail.description ?? "")
-                    .padding(Theme.Spacing.page)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            #if os(iOS)
-            .presentationDetents([.medium, .large])
-            #endif
-        }
+        .tint(.primary)
         .accessibilityLabel("更多操作")
         .accessibilityIdentifier("playlistMoreActions")
+    }
+
+    @ViewBuilder
+    private func playlistMoreMenuItems(_ detail: PlaylistDetail) -> some View {
+        if let description = detail.description, !description.isEmpty {
+            Button { showFullDescription = true } label: {
+                Label("歌单简介", systemImage: "text.alignleft")
+            }
+        }
+        if isLikedPlaylist, provider.supports(.intelligenceList) {
+            Button(action: startHeartbeat) { Label("心动", systemImage: "waveform.path.ecg") }
+                .disabled(playable.isEmpty)
+        }
+        if isOwnPlaylist, !isLikedPlaylist, provider.supportsPlaylistRename {
+            Button("重命名歌单") {
+                playlistName = detail.name
+                showRename = true
+            }
+            .disabled(isRenaming || isDeleting)
+        }
+        if isOwnPlaylist, !isLikedPlaylist, provider.supports(.playlistDeletion) {
+            Button("删除歌单", role: .destructive) { confirmDelete = true }
+                .disabled(isDeleting)
+        }
+        Menu {
+            Picker("排序方式", selection: $model.sortOrder) {
+                ForEach(PlaylistTrackSort.allCases, id: \.self) { order in
+                    Text(LocalizedStringKey(order.rawValue)).tag(order)
+                }
+            }
+            .pickerStyle(.inline)
+            .labelsHidden()
+        } label: { Label("排序方式", systemImage: "arrow.up.arrow.down") }
+        DownloadCollectionButton(tracks: model.tracks, owner: "playlist:\(playlistID)", name: detail.name,
+                                 enabled: model.canDownloadAll, menuPresentation: true)
     }
 
     /// Gray tracks resolve from other sources, so every track is playable.
@@ -424,19 +490,34 @@ struct PlaylistDetailView: View {
     }
 
     private func toggleSubscribe(_ detail: PlaylistDetail) {
-        guard !isSubscribing, canSubscribe(detail) else { return }
+        guard !isSubscribing else { return }
+        if !canSubscribe(detail) {
+            guard !isOwnPlaylist else { return }
+            let nowSaved = localFavorites.toggle(
+                kind: .playlist,
+                id: detail.id,
+                provider: provider,
+                title: detail.name,
+                subtitle: detail.creator?.nickname ?? provider.name,
+                coverURL: detail.coverURL,
+                trackCount: detail.trackCount
+            )
+            ToastCenter.shared.show(nowSaved ? String(localized: "已本地收藏歌单（可在音乐库查看）") : String(localized: "已取消本地收藏"))
+            return
+        }
         let binding = MusicProviderContext.shared.authenticationKey
         let target = !detail.subscribed
         isSubscribing = true
+        model.detail?.subscribed = target
         Task {
             defer { isSubscribing = false }
             do {
                 try await MusicLibrary.subscribePlaylist(id: detail.id, subscribe: target)
                 guard binding == MusicProviderContext.shared.authenticationKey else { return }
-                model.detail?.subscribed = target
                 await account.refreshLibrary()
             } catch {
                 guard binding == MusicProviderContext.shared.authenticationKey else { return }
+                model.detail?.subscribed = !target
                 ToastCenter.shared.show(error.localizedDescription)
             }
         }

@@ -28,10 +28,28 @@ extension EnvironmentValues {
 ///   single vertical scroll layout with the hero above the tracks.
 struct SongCollectionSplitPage<Sidebar: View, Content: View>: View {
     var phoneLayout = PhonePageLayout()
+    @ObservedObject private var settings = SettingsManager.shared
     private let callerFile: StaticString
     private let callerLine: UInt
+    @State private var locateTarget: TrackLocateTarget?
     @ViewBuilder var sidebar: () -> Sidebar
     @ViewBuilder var content: () -> Content
+
+    private var phoneLocateBottomPadding: CGFloat {
+        #if os(iOS)
+        let isSafariCompact = settings.enhancedFeaturesEnabled && settings.iosBottomBarStyle == .safariCompact
+        if isSafariCompact {
+            return 82
+        }
+        if #available(iOS 26.0, *) {
+            // Native TabView + tabViewBottomAccessory already insets this view's bottom safe area.
+            return 16
+        }
+        return 128
+        #else
+        return 20
+        #endif
+    }
 
     init(file: StaticString = #fileID, line: UInt = #line,
          @ViewBuilder sidebar: @escaping () -> Sidebar,
@@ -53,18 +71,45 @@ struct SongCollectionSplitPage<Sidebar: View, Content: View>: View {
         return min(preferred, max(280, (totalWidth * 0.45).rounded()))
     }
 
+    private func locate(_ target: TrackLocateTarget, using proxy: ScrollViewProxy) {
+        withAnimation(.easeInOut(duration: 0.35)) {
+            proxy.scrollTo(target.rowID, anchor: .center)
+        }
+        TrackLocateCoordinator.shared.pulse(trackID: target.trackID)
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(140))
+            withAnimation(.easeInOut(duration: 0.25)) {
+                proxy.scrollTo(target.rowID, anchor: .center)
+            }
+        }
+    }
+
     var body: some View {
         if phoneLayout.isEnabled {
-            ScenePreservingScrollView(file: callerFile, line: callerLine) {
-                VStack(alignment: .leading, spacing: Theme.Spacing.section) {
-                    sidebar()
-                    content()
-                    PlayerClearanceSpacer()
+            ScrollViewReader { scrollProxy in
+                ScenePreservingScrollView(file: callerFile, line: callerLine) {
+                    VStack(alignment: .leading, spacing: Theme.Spacing.section) {
+                        sidebar()
+                        content()
+                        PlayerClearanceSpacer()
+                    }
                 }
+                #if os(iOS)
+                .scrollDismissesKeyboard(.interactively)
+                #endif
+                .onPreferenceChange(TrackLocateCandidateKey.self) { locateTarget = $0 }
+                .overlay(alignment: .bottomTrailing) {
+                    if let target = locateTarget {
+                        LocatePlayingTrackButton {
+                            locate(target, using: scrollProxy)
+                        }
+                        .padding(.trailing, 16)
+                        .padding(.bottom, phoneLocateBottomPadding)
+                        .transition(.scale.combined(with: .opacity))
+                    }
+                }
+                .animation(AppAnimation.quick, value: locateTarget)
             }
-            #if os(iOS)
-            .scrollDismissesKeyboard(.interactively)
-            #endif
         } else {
             GeometryReader { geometry in
                 let leftWidth = Self.sidebarWidth(for: geometry.size.width)
@@ -85,18 +130,32 @@ struct SongCollectionSplitPage<Sidebar: View, Content: View>: View {
                         .frame(width: leftWidth, height: sidebarHeight, alignment: .top)
                         .padding(.bottom, bottomClearance)
 
-                    ScenePreservingScrollView(file: callerFile, line: callerLine) {
-                        VStack(alignment: .leading, spacing: Theme.Spacing.section) {
-                            content()
-                            PlayerClearanceSpacer()
+                    ScrollViewReader { scrollProxy in
+                        ScenePreservingScrollView(file: callerFile, line: callerLine) {
+                            VStack(alignment: .leading, spacing: Theme.Spacing.section) {
+                                content()
+                                PlayerClearanceSpacer()
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        #if os(iOS)
+                        .scrollDismissesKeyboard(.interactively)
+                        #endif
+                        .environment(\.musicLibraryContentWidth, rightWidth)
+                        .frame(width: rightWidth, height: geometry.size.height, alignment: .top)
+                        .onPreferenceChange(TrackLocateCandidateKey.self) { locateTarget = $0 }
+                        .overlay(alignment: .bottomTrailing) {
+                            if let target = locateTarget {
+                                LocatePlayingTrackButton {
+                                    locate(target, using: scrollProxy)
+                                }
+                                .padding(.trailing, 20)
+                                .padding(.bottom, bottomClearance + 20)
+                                .transition(.scale.combined(with: .opacity))
+                            }
+                        }
+                        .animation(AppAnimation.quick, value: locateTarget)
                     }
-                    #if os(iOS)
-                    .scrollDismissesKeyboard(.interactively)
-                    #endif
-                    .environment(\.musicLibraryContentWidth, rightWidth)
-                    .frame(width: rightWidth, height: geometry.size.height, alignment: .top)
                 }
                 .frame(width: geometry.size.width, height: geometry.size.height, alignment: .topLeading)
             }

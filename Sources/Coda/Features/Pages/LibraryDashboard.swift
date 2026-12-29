@@ -56,7 +56,7 @@ struct LibraryDashboard: View {
         LazyVGrid(columns: [GridItem(.flexible(), spacing: Theme.Spacing.control),
                             GridItem(.flexible(), spacing: Theme.Spacing.control)],
                   spacing: Theme.Spacing.control) {
-            PowerThermalTile { onSettingsPage(.powerThermal) }
+            PowerThermalTile { onSettingsPage(.powerDiagnostics) }
             AutoMixTile { onSettingsPage(.autoMix) }
             PluginsTile { onSettingsPage(.plugins) }
             DashboardTile(icon: "internaldrive.fill", iconColor: .primary,
@@ -323,12 +323,22 @@ private struct PowerThermalTile: View {
     let action: () -> Void
     @EnvironmentObject private var settings: SettingsManager
 
+    private static var thermalDescription: String {
+        switch ProcessInfo.processInfo.thermalState {
+        case .nominal: return String(localized: "正常")
+        case .fair: return String(localized: "微热")
+        case .serious: return String(localized: "较热")
+        case .critical: return String(localized: "过热")
+        @unknown default: return String(localized: "正常")
+        }
+    }
+
     var body: some View {
         DashboardTile(icon: "bolt.fill", iconColor: .green,
                       title: String(localized: "省电与温控"),
-                      subtitle: settings.powerSavingEnabled
-                          ? String(localized: "全局省电已开 · 温度\(PowerSaving.thermalDescription)")
-                          : String(localized: "温度\(PowerSaving.thermalDescription)"),
+                      subtitle: settings.lowPowerMode
+                          ? String(localized: "轻量省电已开 · 温度\(Self.thermalDescription)")
+                          : String(localized: "温度\(Self.thermalDescription)"),
                       action: action)
     }
 }

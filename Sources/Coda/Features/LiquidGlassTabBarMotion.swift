@@ -531,14 +531,14 @@ struct LiquidGlassTabBarOverlay: PlatformViewRepresentable {
         #if os(iOS)
         view.contentScaleFactor = UIScreen.main.scale
         view.autoResizeDrawable = true
-        view.preferredFramesPerSecond = max(60, min(120, UIScreen.main.maximumFramesPerSecond))
+        view.preferredFramesPerSecond = DisplayRefreshPolicy.currentCadence(for: .interactive).preferredFPS
         view.isOpaque = false
         view.backgroundColor = .clear
         view.layer.isOpaque = false
         view.isUserInteractionEnabled = false
         view.isAccessibilityElement = false
         #else
-        view.preferredFramesPerSecond = max(60, min(120, NSScreen.main?.maximumFramesPerSecond ?? 60))
+        view.preferredFramesPerSecond = DisplayRefreshPolicy.currentCadence(for: .interactive).preferredFPS
         view.wantsLayer = true
         view.layer?.isOpaque = false
         view.layer?.backgroundColor = CGColor.clear
@@ -550,6 +550,10 @@ struct LiquidGlassTabBarOverlay: PlatformViewRepresentable {
     }
 
     private func updateMetalView(_ view: MTKView, coordinator: LiquidGlassTabBarRenderer) {
+        let targetFPS = DisplayRefreshPolicy.currentCadence(for: .interactive).preferredFPS
+        if view.preferredFramesPerSecond != targetFPS {
+            view.preferredFramesPerSecond = targetFPS
+        }
         coordinator.updateConfig(
             icons: icons,
             barSize: barSize,
@@ -842,6 +846,18 @@ final class LiquidGlassTabBarRenderer: NSObject, MTKViewDelegate {
             name: UIApplication.didEnterBackgroundNotification,
             object: nil
         )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleRefreshCadenceChanged),
+            name: .NSProcessInfoPowerStateDidChange,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleRefreshCadenceChanged),
+            name: ProcessInfo.thermalStateDidChangeNotification,
+            object: nil
+        )
         #endif
     }
 
@@ -895,11 +911,24 @@ final class LiquidGlassTabBarRenderer: NSObject, MTKViewDelegate {
 
     #if os(iOS)
     @objc private func handleDidBecomeActive() {
+        applyPreferredFrameRate()
         engine.wake()
     }
 
     @objc private func handleDidEnterBackground() {
         view?.isPaused = true
+    }
+
+    @objc private func handleRefreshCadenceChanged() {
+        applyPreferredFrameRate()
+    }
+
+    private func applyPreferredFrameRate() {
+        guard let view else { return }
+        let targetFPS = DisplayRefreshPolicy.currentCadence(for: .interactive).preferredFPS
+        if view.preferredFramesPerSecond != targetFPS {
+            view.preferredFramesPerSecond = targetFPS
+        }
     }
     #endif
 

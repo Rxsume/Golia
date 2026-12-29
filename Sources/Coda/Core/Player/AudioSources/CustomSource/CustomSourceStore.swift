@@ -16,6 +16,8 @@ struct CustomSource: Codable, Identifiable, Hashable, Sendable {
     var importedAt: Date
     /// Platforms and tiers from the last successful load, shown before loading again.
     var capabilities: [String: [String]]?
+    /// Last successful end-to-end latency probe in milliseconds (persisted for speed-priority ranking).
+    var lastLatencyMs: Int? = nil
 
     var info: [String: String] {
         ["name": name, "description": summary, "version": version, "author": author,
@@ -71,20 +73,57 @@ final class CustomSourceStore: ObservableObject {
     private var runtimes: [String: LXScriptRuntime] = [:]
     /// Finishes only once the runtime is registered, so every waiter can use it.
     private var loading: [String: (token: UUID, task: Task<LXScriptRuntime.Capabilities, Error>)] = [:]
+    private var idleUnloadTask: Task<Void, Never>?
+    private static let idleRuntimeTimeout: Duration = .seconds(300)
     private let fileURL: URL
 
-    init(fileURL: URL = CodaDirectories.applicationSupport("CustomSources").appendingPathComponent("sources.json")) {
+    nonisolated static var bundledStudioSourcesURL: URL? {
+        CodaResourceBundle.current?.url(forResource: "LXStudioSources", withExtension: "json")
+    }
+
+    nonisolated static var bundledFreeSourcesURL: URL? {
+        CodaResourceBundle.current?.url(forResource: "LXFreeSources", withExtension: "json")
+    }
+
+    nonisolated static var bundledCatalogSourcesURL: URL? {
+        CodaResourceBundle.current?.url(forResource: "LXCatalog", withExtension: "json")
+    }
+
+    struct BundledFreeCatalog: Codable {
+        let sources: [CustomSource]
+        let preferredNames: [String]
+    }
+
+    private convenience init() {
+        let file = CodaDirectories.applicationSupport("CustomSources").appendingPathComponent("sources.json")
+        self.init(
+            fileURL: file,
+            catalogURL: Self.bundledCatalogSourcesURL,
+            freeSourcesURL: Self.bundledFreeSourcesURL,
+            studioSourcesURL: Self.bundledStudioSourcesURL
+        )
+    }
+
+    init(
+        fileURL: URL,
+        catalogURL: URL? = nil,
+        freeSourcesURL: URL? = nil,
+        studioSourcesURL: URL? = nil
+    ) {
         self.fileURL = fileURL
         if let data = try? Data(contentsOf: fileURL),
            let stored = try? JSONDecoder().decode([CustomSource].self, from: data) {
             sources = Self.enabledFirst(stored)
         }
+        importBundledCatalogIfNeeded(studioSourcesURL, markerName: "lx-studio-20261214.installed")
+        importBundledFreeCatalogIfNeeded(freeSourcesURL, markerName: "lx-free-restore-20261215.installed")
+        importBundledCatalogIfNeeded(catalogURL, markerName: "lx-catalog-restore-20261215.installed")
         seedBundledSources()
     }
 
-    /// Custom sources bundled with the app, seeded enabled into 自定义源管理
-    /// once each; deleting one does not bring it back, and a source the user
-    /// already imported under the same name is left untouched.
+    /// Golia's eight bundled custom sources, seeded enabled once each;
+    /// deleting one does not bring it back, and a same-name source the user
+    /// already imported is left untouched.
     private static let bundledSources: [(file: String, url: String?)] = [
         ("dujia-v9", nil),
         ("afb46d0a8a", "https://anhe-player.loc.cc/sources/afb46d0a8a.js"),
@@ -103,7 +142,8 @@ final class CustomSourceStore: ObservableObject {
         for bundled in Self.bundledSources where !seeded.contains(bundled.file) {
             seeded.insert(bundled.file)
             changed = true
-            guard let data = Self.bundledSourceData(bundled.file),
+            guard let url = CodaResourceBundle.current?.url(forResource: bundled.file, withExtension: "js", subdirectory: "BundledSources"),
+                  let data = try? Data(contentsOf: url),
                   let text = String(data: data, encoding: .utf8) else { continue }
             let name = Self.header(of: text)["name"] ?? bundled.file
             guard !sources.contains(where: { $0.name == String(name.prefix(48)) }) else { continue }
@@ -114,17 +154,38 @@ final class CustomSourceStore: ObservableObject {
         if changed { UserDefaults.standard.set(Array(seeded), forKey: Self.bundledSeededKey) }
     }
 
-    private nonisolated static func bundledSourceData(_ file: String) -> Data? {
-        let bundles = [Bundle.main.url(forResource: "Coda_CodaCore", withExtension: "bundle")
-                        .flatMap(Bundle.init(url:)), Bundle.main].compactMap { $0 }
-        for bundle in bundles {
-            if let url = bundle.url(forResource: file, withExtension: "js", subdirectory: "BundledSources")
-                ?? bundle.url(forResource: file, withExtension: "js"),
-               let data = try? Data(contentsOf: url) {
-                return data
+    private func importBundledFreeCatalogIfNeeded(_ catalogURL: URL?, markerName: String) {
+        let marker = fileURL.deletingLastPathComponent().appendingPathComponent(markerName)
+        guard let catalogURL, !FileManager.default.fileExists(atPath: marker.path) else { return }
+        do {
+            try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let payload = try JSONDecoder().decode(BundledFreeCatalog.self, from: Data(contentsOf: catalogURL))
+            for item in payload.sources where !sources.contains(where: { $0.id == item.id || $0.name == item.name }) {
+                sources.append(item)
             }
+            sources = Self.enabledFirst(sources)
+            try JSONEncoder().encode(sources).write(to: fileURL, options: .atomic)
+            try Data().write(to: marker, options: .atomic)
+        } catch {
+            Self.log.error("free catalog import failed: \(error.localizedDescription, privacy: .public)")
         }
-        return nil
+    }
+
+    private func importBundledCatalogIfNeeded(_ catalogURL: URL?, markerName: String) {
+        let marker = fileURL.deletingLastPathComponent().appendingPathComponent(markerName)
+        guard let catalogURL, !FileManager.default.fileExists(atPath: marker.path) else { return }
+        do {
+            try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let catalog = try JSONDecoder().decode([CustomSource].self, from: Data(contentsOf: catalogURL))
+            for item in catalog where !sources.contains(where: { $0.id == item.id || $0.name == item.name }) {
+                sources.append(item)
+            }
+            sources = Self.enabledFirst(sources)
+            try JSONEncoder().encode(sources).write(to: fileURL, options: .atomic)
+            try Data().write(to: marker, options: .atomic)
+        } catch {
+            Self.log.error("studio catalog import failed: \(error.localizedDescription, privacy: .public)")
+        }
     }
 
     /// Enabled sources first, each group keeping its relative order.
@@ -153,13 +214,16 @@ final class CustomSourceStore: ObservableObject {
 
     /// Adds or replaces (by name) a source without loading it.
     @discardableResult
-    private func upsert(script text: String, fallbackName: String, sourceURL: String?) throws -> CustomSource {
+    private func upsert(script text: String, fallbackName: String, sourceURL: String?,
+                        isEnabled: Bool? = nil, matchingID: String? = nil) throws -> CustomSource {
         guard !text.isEmpty else { throw ImportError.empty }
         guard text.utf8.count <= Self.maximumScriptSize else { throw ImportError.tooLarge }
         guard text.contains("lx") else { throw ImportError.notScript }
         let header = Self.header(of: text)
         let name = header["name"].flatMap { $0.isEmpty ? nil : $0 } ?? (fallbackName.isEmpty ? String(localized: "未命名音源") : fallbackName)
-        let existing = sources.firstIndex { $0.name == String(name.prefix(48)) }
+        let existing = sources.firstIndex { item in
+            matchingID.map { $0 == item.id } ?? (item.name == String(name.prefix(48)))
+        }
         let source = CustomSource(
             id: existing.map { sources[$0].id } ?? UUID().uuidString,
             name: String(name.prefix(48)),
@@ -169,9 +233,10 @@ final class CustomSourceStore: ObservableObject {
             homepage: String((header["homepage"] ?? "").prefix(200)),
             script: text,
             sourceURL: sourceURL,
-            isEnabled: existing.map { sources[$0].isEnabled } ?? true,
+            isEnabled: isEnabled ?? existing.map { sources[$0].isEnabled } ?? true,
             importedAt: Date(),
-            capabilities: nil)
+            capabilities: nil,
+            lastLatencyMs: existing.flatMap { sources[$0].lastLatencyMs })
         if let existing {
             sources[existing] = source
         } else {
@@ -181,6 +246,27 @@ final class CustomSourceStore: ObservableObject {
         unload(source.id)
         save()
         return source
+    }
+
+    func repositorySource(repo: String, path: String) -> CustomSource? {
+        sources.first { item in
+            guard let address = item.sourceURL, let url = URL(string: address),
+                  url.host?.lowercased() == "raw.githubusercontent.com" else { return false }
+            let parts = url.pathComponents.dropFirst()
+            return parts.count >= 4 && parts.prefix(2).joined(separator: "/").lowercased() == repo &&
+                parts.dropFirst(3).joined(separator: "/") == path
+        }
+    }
+
+    @discardableResult
+    func applyRepositoryScript(_ script: String, repo: String, path: String, url: URL) throws -> Bool {
+        let header = Self.header(of: script)
+        guard let name = header["name"], !name.isEmpty, script.contains("lx") else { return false }
+        let previous = repositorySource(repo: repo, path: path)
+        if sources.contains(where: { $0.name == String(name.prefix(48)) && $0.id != previous?.id }) { return false }
+        try upsert(script: script, fallbackName: name, sourceURL: url.absoluteString,
+                   isEnabled: previous?.isEnabled ?? false, matchingID: previous?.id)
+        return true
     }
 
     func importOnline(_ address: String) async throws -> CustomSource {
@@ -222,6 +308,18 @@ final class CustomSourceStore: ObservableObject {
         save()
     }
 
+    func rename(_ id: String, to newName: String) {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let index = sources.firstIndex(where: { $0.id == id }) else { return }
+        sources[index].name = String(trimmed.prefix(48))
+        save()
+    }
+
+    func move(fromOffsets offsets: IndexSet, toOffset destination: Int) {
+        sources.move(fromOffsets: offsets, toOffset: destination)
+        save()
+    }
+
     func remove(_ id: String) {
         if let source = sources.first(where: { $0.id == id }) { RunLog.info(.source, "删除音源 \(source.name)") }
         unload(id)
@@ -246,14 +344,143 @@ final class CustomSourceStore: ObservableObject {
         }
     }
 
-    // MARK: - Latency
+    // MARK: - Latency & Speed-Priority Sorting
 
     var isMeasuringLatency: Bool { latencies.values.contains(.measuring) }
+
+    /// Whether any enabled source has a live or persisted latency reading that can be sorted on.
+    var hasSortableLatencies: Bool {
+        enabledSources.contains { source in
+            if case .measured = latencies[source.id] { return true }
+            if case .failed = latencies[source.id] { return true }
+            return source.lastLatencyMs != nil
+        }
+    }
+
+    /// The ID of the fastest successfully measured enabled source (for UI badge highlighting).
+    var fastestEnabledSourceID: String? {
+        var best: (id: String, ms: Int)?
+        for source in enabledSources {
+            guard let ms = effectiveLatencyMs(for: source) else { continue }
+            if best == nil || ms < best!.ms {
+                best = (source.id, ms)
+            }
+        }
+        return best?.id
+    }
+
+    /// Returns the live measured latency, or persisted `lastLatencyMs` when not currently failed.
+    func effectiveLatencyMs(for source: CustomSource) -> Int? {
+        switch latencies[source.id] {
+        case .measured(let ms): return ms
+        case .failed: return nil
+        case .measuring, nil: return source.lastLatencyMs
+        }
+    }
+
+    /// Playback ranking bonus so lower-latency verified sources genuinely win priority.
+    func speedPriorityBonus(for id: String) -> Double {
+        if let live = latencies[id] {
+            switch live {
+            case .measured(let ms):
+                return Self.latencyScoreBonus(milliseconds: ms)
+            case .failed:
+                return -15
+            case .measuring:
+                break
+            }
+        }
+        if let persisted = sources.first(where: { $0.id == id })?.lastLatencyMs {
+            return Self.latencyScoreBonus(milliseconds: persisted)
+        }
+        return 0
+    }
+
+    nonisolated static func latencyScoreBonus(milliseconds: Int) -> Double {
+        switch milliseconds {
+        case ..<300: return 12
+        case ..<700: return 8
+        case ..<1500: return 4
+        default: return 0
+        }
+    }
+
+    /// Pure deterministic speed-priority sort:
+    /// Enabled sources first (fastest live/persisted latency ascending -> unmeasured -> failed),
+    /// followed by disabled sources in their original relative order.
+    nonisolated static func sortedByLatency(
+        _ sources: [CustomSource],
+        latencies: [String: Latency]
+    ) -> [CustomSource] {
+        let indexed = Array(sources.enumerated())
+        let enabled = indexed.filter { $0.element.isEnabled }
+        let disabled = indexed.filter { !$0.element.isEnabled }.map(\.element)
+
+        func rankKey(for item: (offset: Int, element: CustomSource)) -> (Int, Int, Int) {
+            let source = item.element
+            if let live = latencies[source.id] {
+                switch live {
+                case .measured(let ms):
+                    return (0, ms, item.offset)
+                case .failed:
+                    return (3, Int.max, item.offset)
+                case .measuring:
+                    if let saved = source.lastLatencyMs {
+                        return (1, saved, item.offset)
+                    }
+                    return (2, Int.max, item.offset)
+                }
+            }
+            if let saved = source.lastLatencyMs {
+                return (1, saved, item.offset)
+            }
+            return (2, Int.max, item.offset)
+        }
+
+        let orderedEnabled = enabled
+            .sorted { rankKey(for: $0) < rankKey(for: $1) }
+            .map(\.element)
+        return orderedEnabled + disabled
+    }
+
+    /// Reorders enabled sources fastest-first using current/persisted latencies and persists the new priority.
+    @discardableResult
+    func sortByLatency(notify: Bool = true) -> Int {
+        let reordered = Self.sortedByLatency(sources, latencies: latencies)
+        let measuredCount = enabledSources.filter { effectiveLatencyMs(for: $0) != nil }.count
+        if reordered.map(\.id) != sources.map(\.id) {
+            sources = reordered
+            save()
+        }
+        if notify {
+            if let fastest = enabledSources.first, let ms = effectiveLatencyMs(for: fastest) {
+                RunLog.info(.source, "已按延迟排序 \(measuredCount) 个音源，当前最快：\(fastest.name)（\(ms) ms）")
+                ToastCenter.shared.show("已按延迟排序 · 最快「\(fastest.name)」\(ms) ms")
+            } else {
+                ToastCenter.shared.show("未检测到可用音源，请检查网络或音源脚本")
+            }
+        }
+        return measuredCount
+    }
 
     /// Measures every enabled script. Only runs when the user asks: each check
     /// is a real request to the script's service.
     func measureLatencies() {
         for source in enabledSources { measureLatency(source.id) }
+    }
+
+    /// Concurrently probes all enabled sources and automatically sorts them fastest-first upon completion.
+    func measureLatenciesAndSort() {
+        let targets = enabledSources.map(\.id)
+        guard !targets.isEmpty else { return }
+        let tasks = targets.compactMap { measureLatency($0) }
+        Task { @MainActor [weak self] in
+            for task in tasks {
+                await task.value
+            }
+            guard let self else { return }
+            self.sortByLatency(notify: true)
+        }
     }
 
     @discardableResult
@@ -273,6 +500,20 @@ final class CustomSourceStore: ObservableObject {
             guard !Task.isCancelled else { return }
             measurements[id] = nil
             latencies[id] = result
+            if let idx = sources.firstIndex(where: { $0.id == id }) {
+                switch result {
+                case .measured(let ms):
+                    sources[idx].lastLatencyMs = ms
+                    save()
+                case .failed:
+                    if sources[idx].lastLatencyMs != nil {
+                        sources[idx].lastLatencyMs = nil
+                        save()
+                    }
+                case .measuring:
+                    break
+                }
+            }
         }
         measurements[id] = task
         return task
@@ -282,9 +523,31 @@ final class CustomSourceStore: ObservableObject {
 
     /// The loaded runtime and its declared platforms, loading the script on first use.
     func runtime(for id: String) async throws -> (LXScriptRuntime, LXScriptRuntime.Capabilities) {
+        scheduleIdleUnload()
         let capabilities = try await capabilities(of: id)
         guard let runtime = runtimes[id] else { throw LXScriptRuntime.RuntimeError.notLoaded }
+        scheduleIdleUnload()
         return (runtime, capabilities)
+    }
+
+    private func scheduleIdleUnload() {
+        idleUnloadTask?.cancel()
+        idleUnloadTask = Task { [weak self] in
+            do { try await Task.sleep(for: Self.idleRuntimeTimeout) }
+            catch { return }
+            guard !Task.isCancelled, let self else { return }
+            self.idleUnloadTask = nil
+            guard self.loading.isEmpty, self.measurements.isEmpty else {
+                self.scheduleIdleUnload()
+                return
+            }
+            for id in Array(self.runtimes.keys) {
+                self.runtimes.removeValue(forKey: id)?.close()
+                if self.statuses[id] == .ready {
+                    self.statuses[id] = .idle
+                }
+            }
+        }
     }
 
     @discardableResult

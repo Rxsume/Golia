@@ -309,10 +309,9 @@ extension View {
     }
 }
 
-/// The first signed-in account's avatar. Other accounts are already shown by
-/// their platform marks beside the name; stacking their avatars behind this
-/// one read as a ghost image, so only one avatar is drawn. Shown only: the
-/// stack takes no taps.
+/// Every signed-in account's avatar, the first one in front. Wide, they all sit
+/// side by side; narrow, at most two peek out from behind the first. Shown only:
+/// the stack takes no taps.
 private struct LibraryAvatarStack: View {
     typealias Entry = LibraryAccountEntry
 
@@ -320,8 +319,8 @@ private struct LibraryAvatarStack: View {
     let side: CGFloat
     let fansOut: Bool
 
-    private var step: CGFloat { 0 }
-    private var shownBehind: Int { 0 }
+    private var step: CGFloat { fansOut ? side * 0.4 : 14 }
+    private var shownBehind: Int { fansOut ? min(max(entries.count - 1, 0), entries.count) : 0 }
 
     var body: some View {
         let behind = shownBehind
@@ -350,10 +349,7 @@ private struct LibraryAvatarStack: View {
 
     @ViewBuilder
     private func avatar(_ entry: Entry) -> some View {
-        // Not animated: with the crossfade the placeholder stays drawn under
-        // the image, and a transparent avatar lets the person glyph ghost
-        // through it.
-        CachedAsyncImage(url: entry.avatarURL.flatMap(URL.init(string:)), animated: false) { placeholder }
+        CachedAsyncImage(url: entry.avatarURL.flatMap(URL.init(string:))) { placeholder }
     }
 
     private var placeholder: some View {

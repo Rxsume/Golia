@@ -1,41 +1,115 @@
-<p align="center">
-  <img src="docs/assets/icon.png" width="128" alt="Golia 图标">
-</p>
+<div align="center">
 
-<h1 align="center">Golia</h1>
+<img src="docs/assets/icon.png" width="88" height="88" alt="Coda 7obu 增强版图标">
 
-<h3 align="center">流光歌词 · 好的音乐，没有“围墙”</h3>
+# Coda 7obu 增强版 · Apple
 
-<p align="center">面向 Mac、iPhone 与 iPad 的原生 SwiftUI 音乐客户端。</p>
+原生 iPhone / iPad / macOS 音乐客户端（iOS 16+ · macOS 15+）。
 
-<p align="center">
-  macOS 15+ · iOS / iPadOS 16+ · 开源免费
-</p>
+基于 [Wow-CaiCai/Coda](https://github.com/Wow-CaiCai/Coda) 的开源增强版（AGPL-3.0）
+
+**中文** | [English](README_EN.md)
+
+[![AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue?style=flat-square)](LICENSE)
+[![Platforms](https://img.shields.io/badge/Platform-iOS_%7C_iPadOS_%7C_macOS-black?style=flat-square)](#下载)
+
+</div>
 
 ---
 
-Golia 由两部分合并而成：
+## 下载
 
-- **底座**：[Coda 0.1.7](https://github.com/Wow-CaiCai/Coda/releases/tag/v0.1.7)（Wow-CaiCai/Coda），原生 SwiftUI 音乐客户端——多平台在线音乐、本地与 Navidrome、逐字同步歌词、封面取色播放页、Cover Flow、动态封面等功能均来自 Coda。
-- **流光页面**：Golia 原 Folia 网页版的 classic 可视化（单行居中歌词、逐字点亮、发光、呼吸浮动），已用 SwiftUI 原生重写在 `Sources/Coda/Features/Player/FlowingLightLyricsView.swift`，是播放页默认歌词页；歌词区右下角的「流光歌词」按钮可切回 Coda 的滚动歌词。
+<!-- DOWNLOADS:START -->
+**最新版本：v1.7.0 · Apple 端**
 
-原 Golia 的 React/Electron 网页版文件已全部移除，只保留流光页面（原生重写）。旧版代码在合并前的 `main` 历史与 `v0.7.29-lx26` 等标签中。
+<table width="100%">
+<tr>
+<td width="50%" valign="top">
+<b>iPhone / iPad</b><br>
+iOS / iPadOS 16+ · 含桌面小组件<br>
+<a href="https://github.com/91vrvd/Coda/releases/download/v1.7.0/Coda-1.7.0-iOS.ipa"><b>下载 IPA</b></a> · <a href="https://raw.githubusercontent.com/91vrvd/Coda/main/altstore.json">AltStore 源</a>
+</td>
+<td width="50%" valign="top">
+<b>macOS</b><br>
+macOS 15+ · Apple 芯片与 Intel 通用<br>
+<a href="https://github.com/91vrvd/Coda/releases/download/v1.7.0/Coda-1.7.0-macOS-Universal.zip"><b>下载 Universal ZIP</b></a>
+</td>
+</tr>
+</table>
 
-## 安装
+<sub>累计下载 3,262 · iOS 3,077 · macOS 185 · 每日更新</sub>
+<!-- DOWNLOADS:END -->
 
-- **iOS**：GitHub Actions 的 `iOS IPA (unsigned)` 工作流在 `coda-merge` / `main` 分支自动构建未签名 IPA，下载后用 AltStore / SideStore / LiveContainer 等工具签名侧载。Bundle ID 为 `wow.caicai.coda`，覆盖安装 Coda 时保留登录与资料。
-- **Mac**：`bash Scripts/build-app.sh release` 构建 `.app`，或等 Release 标签发布。
+> 需要 Windows 10/11 或 Android 8.0+ 版本？请前往独立仓库：[91vrvd/Coda-CrossPlatform](https://github.com/91vrvd/Coda-CrossPlatform)
 
-## 开发
+<sub>iOS 安装提醒：侧载签名时请勿开启「移除 embedded」，改主 Bundle ID 请同步修改小组件 ID。详见 [安装指南](docs/INSTALL.md)。</sub>
 
-```sh
-swift build          # macOS 构建
-swift test           # 测试
-make ios-test        # iOS 模拟器测试（需要 Xcode）
-```
+## 功能一览
 
-iOS 工程在 `ios/CodaIOS.xcodeproj`（由 `ios/project.yml` 经 XcodeGen 生成），共享代码是 SwiftPM 包 `CodaCore`（`Sources/Coda`）。流光页接的是 Coda 自带的歌词时钟（`LyricsCursor`），逐字时序、每曲时序偏移与拖动进度自动同步；没有逐字时序的 LRC 会按字均分点亮。
+本软件面向 iPhone、iPad 与 Mac 提供原生 SwiftUI 音乐体验，聚集了：**统一五模式播控与快捷歌单切换**、**全平台收藏融合与按平台精准聚合漫游 2.0**、**离线内嵌 Folia 19 套动态歌词舞台与长按 WebGL 歌词分享卡片**、**48kHz K 歌录音棚与本地/在线 AI 分轨伴奏**、**专业升降调/变速无极补偿与 38 套音效 10 段 EQ**、**多平台原生高清 MV 全幅影院（按需开启）**、**高潮定位与高潮速听连播**、**双引擎听歌识曲与本机离线音乐扫描**、**Metal 水波纹切歌与全端自定义壁纸**、**锁屏控制/灵动岛与 iOS 120Hz 桌面小组件**、**车载蓝牙系统音量真同步/打断恢复、驾驶模式与 CarPlay 单击切模式**、**平台云端双向同步队列**、**听歌报告 v2（日维度/专辑榜/跨源去重/CSV 与 JSON v2 备份）**、**自定义播放页功能栏与 3 套底栏样式**、**设置精准搜索**、**`.codabackup` 免重登本地同步备份**、**跨端「一起听」同步房间**及**纯净原版省电模式与闪退一键上报**。
 
-## 许可证
+**v1.7.0 更新**：默认开启真实 iOS 系统音量同步（消除车载蓝牙/按键不同步）与语音/导航/电话打断后 5 步重连恢复，固定音量车机诚实提示外设控音；驾驶模式与 CarPlay 改为单击直切 5 种播放模式（去弹窗）；新增平台云端双向同步离线补传队列（网易云原生兜底，QQ/Spotify 诚实降级）；听歌报告升级 v2（今日维度/专辑榜/10s 跨源去重/BOM CSV/JSON v2）；修复 TrollStore 小组件与灵动岛 `group.wow.caicai.coda` 内嵌权限、iOS 16 折叠/播客刷新/识曲图标/三点菜单/设置页快捷中心，并新增竖屏歌词「显示控制栏」胶囊、隐藏歌单/播客与大封面切歌词开关。
 
-AGPL-3.0，见 [LICENSE](LICENSE) 与 [COPYING](COPYING)。Coda 与 Golia/Folia 均为 AGPL-3.0；第三方组件声明见 [ThirdPartyNotices](ThirdPartyNotices)。
+**v1.6.3 改进**：音源优选页常驻展示已启用的 `foreignSongs` 插件供流源（如 Apple Music 换区版等纯供流插件），切歌/切回/重启后不再消失，区块标题直接显示平台名不再误标「未登录」。
+
+**v1.6.2 修复**：修复 iPhone / iPad 在歌曲列表长按或点击 `...` →「播放 MV」时触发 `SIGTRAP` 闪退的问题（#42、#36），精简移除内置 AI 助手及相关配置，并增强 POSIX 信号崩溃堆栈采集与 iOS Commit 信息上报。
+
+**v1.6.1 紧急修复**：修复公开版在常规社区插件下 MV 无法播放的问题（内置原生多平台 MV 兜底解析，无需更换插件，开开关即可直接播放）；修复 Spotify / Apple Music 繁体中文歌名与歌手名、双语斜杠标题（如《最伟大的作品 / Greatest Works of Art》）与英文歌手别名匹配失败的问题；补齐 iPhone 竖屏 MV 错误提示与播放流自动切源兜底。
+
+**v1.6.0 新增**：设置页全面重构与精准搜索、全端原生自定义壁纸、iPhone/iPad 小中大号 120Hz 桌面小组件、统一五模式播控与按平台精准漫游、听歌报告全部/本机/云端三维度、`.codabackup` 免重登本地备份、跨端「一起听」房间、闪退一键上报与三档自动播放策略。
+
+## 界面预览
+
+<p align="center">
+  <img src="docs/assets/hero-mac.jpg" width="100%" alt="Coda 7obu 增强版 macOS 主界面">
+</p>
+
+<table width="100%">
+<tr>
+<td width="50%" align="center"><img src="docs/assets/hero-ios-1.jpg" width="260" alt="动态歌词界面"></td>
+<td width="50%" align="center"><img src="docs/assets/hero-ios-2.jpg" width="260" alt="K 歌与播放控制界面"></td>
+</tr>
+</table>
+
+<p align="center">
+  <a href="https://github.com/91vrvd/Coda/releases/tag/v1.5.0">
+    <img src="docs/assets/promo-v150-poster.jpg" width="72%" alt="观看 v1.5.0 功能宣传片（跳转 Release 页面）">
+  </a><br>
+  <sub>点击封面观看 v1.5.0 功能宣传片（28s · Mac & iPhone 双端实机画面）</sub>
+</p>
+
+## 核心功能
+
+- **简洁五模式播控与快捷歌单切换**：顺序、列表循环、单曲循环、随机、漫游五模式合一，轻点切换、长按选单，支持一键切回经典布局。
+- **按平台精准的音乐漫游与全平台收藏**：单平台听歌自动播放该平台私人推荐，全平台收藏歌单自动开启跨平台聚合漫游 2.0，避开重复与跳过曲目。
+- **Folia 动态歌词、K 歌与专业调音**：内置 19 套离线动态歌词舞台、48kHz K 歌录音棚与 AI 分轨伴奏、升降调/变速无极补偿及 38 套音效 10 段 EQ。
+- **锁屏控制、桌面小组件与车载生态**：透明锁屏卡片快捷切模式、清爽灵动岛、iPhone/iPad 小中大号 120Hz 小组件、智能车载蓝牙分级与 CarPlay 实时歌词。
+- **本地同步与免重登备份**：导出导入 `.codabackup` 或本地文件夹，换机重装一键恢复账号、设置、歌单、听歌记录与自定义壁纸。
+- **三维度报告与跨端一起听**：分开查看全部 / 本机 / 云端听歌时长；支持局域网与远程房间和朋友同步听歌，可与 Windows / Android 端互通。
+
+<sub>合规声明：本公开版不包含任何内置第三方插件、音源脚本或硬编码密钥。平台能力由用户自行安装的插件提供。</sub>
+
+## 系统要求
+
+| 平台 | 最低要求 |
+| --- | --- |
+| iPhone / iPad | iOS / iPadOS 16+ |
+| macOS | macOS 15+（Apple Silicon / Intel 通用） |
+
+## 文档
+
+- [全量功能与画廊](docs/FEATURES.md) — 完整功能清单、历史截图与全部细节
+- [安装与构建指南](docs/INSTALL.md) — Apple 端安装、AltStore 源、免重登迁移与源码编译
+- [常见问题（FAQ）](docs/FAQ.md) — 插件说明、小组件排查与闪退反馈
+- [更新日志](CHANGELOG.md) — 历次版本改动记录
+- [Windows / Android 独立仓库](https://github.com/91vrvd/Coda-CrossPlatform) — Windows 10/11 与 Android 8.0+ 跨平台版本
+
+---
+
+<p align="center">
+  <a href="LICENSE">AGPL-3.0</a> ·
+  致谢 <a href="https://github.com/Wow-CaiCai/Coda">Wow-CaiCai/Coda</a> ·
+  <a href="https://github.com/91vrvd/Coda-CrossPlatform">Windows / Android 仓库</a> ·
+  <a href="https://github.com/91vrvd/Coda/issues">问题反馈</a> ·
+  <a href="https://ifdian.net/a/91vrvd">爱发电赞助</a>
+</p>

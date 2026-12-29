@@ -19,6 +19,7 @@ private final class MainWindowSettingsState: ObservableObject {
     @Published private(set) var wideCoverFlowEnabled: Bool
     @Published private(set) var showDesktopLyrics: Bool
     @Published private(set) var showMainWindowAmbientBackground: Bool
+    @Published private(set) var mainWindowAmbientBackgroundIntensity: Double
     @Published private(set) var appearance: AppAppearance
 
     private init() {
@@ -26,10 +27,12 @@ private final class MainWindowSettingsState: ObservableObject {
         wideCoverFlowEnabled = settings.wideCoverFlowEnabled
         showDesktopLyrics = settings.showDesktopLyrics
         showMainWindowAmbientBackground = settings.showMainWindowAmbientBackground
+        mainWindowAmbientBackgroundIntensity = settings.mainWindowAmbientBackgroundIntensity
         appearance = settings.appearance
         settings.$wideCoverFlowEnabled.removeDuplicates().assign(to: &$wideCoverFlowEnabled)
         settings.$showDesktopLyrics.removeDuplicates().assign(to: &$showDesktopLyrics)
         settings.$showMainWindowAmbientBackground.removeDuplicates().assign(to: &$showMainWindowAmbientBackground)
+        settings.$mainWindowAmbientBackgroundIntensity.removeDuplicates().assign(to: &$mainWindowAmbientBackgroundIntensity)
         settings.$appearance.removeDuplicates().assign(to: &$appearance)
     }
 }
@@ -52,13 +55,13 @@ private struct TabPageSwitch: ViewModifier {
 
 private struct MainWindowAmbientLayer: View {
     @ObservedObject var artworkStore: NowPlayingArtworkStore
-    @ObservedObject private var settings = SettingsManager.shared
+    @ObservedObject private var windowSettings = MainWindowSettingsState.shared
 
     var body: some View {
-        if settings.showMainWindowAmbientBackground {
+        if windowSettings.showMainWindowAmbientBackground {
             MainWindowAmbientBackground(
                 colors: artworkStore.colors,
-                intensity: settings.mainWindowAmbientBackgroundIntensity
+                intensity: windowSettings.mainWindowAmbientBackgroundIntensity
             )
             .ignoresSafeArea()
         }
@@ -100,6 +103,9 @@ struct MainWindow: View {
     @ObservedObject private var accountSession = MainWindowAccountSession.shared
     @ObservedObject private var windowSettings = MainWindowSettingsState.shared
     @ObservedObject private var collectionsPage = CollectionsPage.shared
+    #if os(macOS)
+    @ObservedObject private var quickHub = StudioQuickHubController.shared
+    #endif
     private var account: AccountStore { AccountStore.shared }
     private var settings: SettingsManager { SettingsManager.shared }
 
@@ -114,8 +120,13 @@ struct MainWindow: View {
     #endif
 
     @State private var compactWindowLayout = false
-    @State private var selectedTab: IOSTab = .home
-    @State private var pagerTab: IOSTab = .home
+    @AppStorage(HostFeature.customNavigation.key) private var customNavigation = false
+    @AppStorage(NavigationPreferences.orderKey) private var tabOrder = NavigationPreferences.standard
+    private var orderedTabs: [GlassTabBar.Item] {
+        IOSTab.items(in: customNavigation ? tabOrder : NavigationPreferences.standard)
+    }
+    @State private var selectedTab: IOSTab = NavigationPreferences.launch()
+    @State private var pagerTab: IOSTab = NavigationPreferences.launch()
     @State private var leavingTab: IOSTab?
     @State private var leavingTabCoveredByCoverFlow = false
     @State private var slideCount = 0
@@ -226,7 +237,9 @@ struct MainWindow: View {
             #endif
             .loginSheet(isPresented: $showLogin)
             .modifier(FirstLaunchOnboarding())
+            .modifier(RemoteAnnouncementHost())
             #if os(macOS)
+            .modifier(MusicVideoPresentationHost())
             // iOS presents Now Playing exclusively in IOSMainWindow. Adding it
             // here as well leaves a second player visible behind a dragged cover.
             .overlay {
@@ -326,12 +339,17 @@ struct MainWindow: View {
         }
         #if os(iOS)
         .backgroundPreferenceValue(AppPageBackgroundKey.self) { color in
-            (color ?? Theme.LikedMusic.background(colorScheme))
+            (CustomBackgroundStore.shared.isActive
+                ? Color.clear
+                : (color ?? Theme.LikedMusic.background(colorScheme)))
                 .ignoresSafeArea(.container)
         }
         #endif
         .coordinateSpace(name: "mainWindow")
         #if os(macOS)
+        .modifier(CrashReportPromptModifier())
+        .modifier(ListenTogetherHostModifier())
+        .onAppear { CrashReportManager.shared.install() }
         .background(MainWindowConfigurator(showsNowPlaying: player.showNowPlaying,
                                            onFullScreenChange: { isFullScreen = $0 }))
         #endif
@@ -341,11 +359,17 @@ struct MainWindow: View {
         .modifier(OfflinePlaybackAlert(player: player, onDownloads: { openDestination(.downloaded) }))
         .modifier(MeteredDownloadAlert())
         .modifier(AddToPlaylistPresentation())
+        .sheet(isPresented: $quickHub.isPresented) {
+            StudioQuickHubSheet()
+                .environmentObject(player)
+        }
+        .modifier(SongRecognitionHostModifier())
         #endif
         .environment(\.openLogin, loginRouter.action { showLogin = true })
         .environment(\.openDestination, destinationRouter.action(openDestination))
         #if os(macOS)
         .modifier(PlaybackLifecycle())
+            .modifier(ReadingLayout())
         #endif
         .onReceive(NotificationCenter.default.publisher(for: .showDownloadedMusic)) { _ in
             openDestination(.downloaded)
@@ -455,7 +479,7 @@ struct MainWindow: View {
                     .zIndex(1)
             }
         }
-        .background(Theme.LikedMusic.background(colorScheme))
+        .background(CustomBackgroundPageSurface(fallback: Theme.LikedMusic.background(colorScheme), clearsOnMac: false))
         #endif
     }
 
@@ -659,7 +683,7 @@ struct MainWindow: View {
                 .padding(.horizontal, Theme.Layout.FloatingChrome.horizontalMargin)
                 .modifier(NowPlayingZoomSourceReporter())
             #endif
-            GlassTabBar(items: IOSTab.barItems, selection: compactTabSelection, onReselect: popToRoot)
+            GlassTabBar(items: orderedTabs, selection: compactTabSelection, onReselect: popToRoot)
                 .frame(height: Theme.Layout.FloatingChrome.tabBarHeight)
                 .padding(.horizontal, Theme.Layout.FloatingChrome.horizontalMargin)
         }

@@ -20,6 +20,36 @@ final class AudioSpectrum {
     /// kick, bass line, voice and cymbals each move their own element.
     nonisolated static let backgroundBandCount = 6
 
+    /// Lock-free flag read on the real-time audio thread so FFT analysis stops
+    /// completely when no visible spectrum bars or fluid background are active.
+    private nonisolated(unsafe) static let consumerActiveFlag: UnsafeMutablePointer<Int32> = {
+        let pointer = UnsafeMutablePointer<Int32>.allocate(capacity: 1)
+        pointer.initialize(to: 0)
+        return pointer
+    }()
+    private nonisolated static let activeConsumerTokens = OSAllocatedUnfairLock(initialState: Set<UUID>())
+
+    nonisolated static var hasActiveConsumers: Bool {
+        consumerActiveFlag.pointee != 0
+    }
+
+    nonisolated static func setConsumer(_ id: UUID, active: Bool) {
+        let becameInactive = activeConsumerTokens.withLock { tokens -> Bool in
+            let wasEmpty = tokens.isEmpty
+            if active {
+                tokens.insert(id)
+            } else {
+                tokens.remove(id)
+            }
+            let isEmpty = tokens.isEmpty
+            consumerActiveFlag.pointee = isEmpty ? 0 : 1
+            return !wasEmpty && isEmpty
+        }
+        if becameInactive {
+            Task { @MainActor in AudioSpectrum.shared.reset() }
+        }
+    }
+
     /// Replaced for each new item rather than cleared.
     ///
     /// The outgoing track's tap keeps running until its player item is actually
@@ -83,6 +113,37 @@ final class AudioSpectrum {
     nonisolated static var isSamplingEnabled: Bool {
         get { samplingEnabled.withLock { $0 } }
         set { samplingEnabled.withLock { $0 = newValue } }
+    }
+
+    private var isBackgroundBypassed = false
+    private var isPowerSaverBypassed = false
+    private var isDemandBypassed = false
+    private var isThermalBypassed = false
+
+    private func recomputeSamplingEnabled() {
+        let enabled = !isBackgroundBypassed && !isPowerSaverBypassed && !isDemandBypassed && !isThermalBypassed
+        Self.isSamplingEnabled = enabled
+        if !enabled { store.reset() }
+    }
+
+    func setBackgroundBypass(_ bypass: Bool) {
+        isBackgroundBypassed = bypass
+        recomputeSamplingEnabled()
+    }
+
+    func setPowerSaverBypass(_ bypass: Bool) {
+        isPowerSaverBypassed = bypass
+        recomputeSamplingEnabled()
+    }
+
+    func setDemandBypass(_ bypass: Bool) {
+        isDemandBypassed = bypass
+        recomputeSamplingEnabled()
+    }
+
+    func setThermalBypass(_ bypass: Bool) {
+        isThermalBypassed = bypass
+        recomputeSamplingEnabled()
     }
 
     /// An isolated analyzer for a deck whose audio is not yet the displayed track
@@ -492,12 +553,7 @@ private final class SpectrumStore: @unchecked Sendable {
             frame += count
             if ringFill == n {
                 if AudioSpectrum.isSamplingEnabled {
-                    // Analyze every 4th hop (~21 FFTs/s at 44.1kHz instead of
-                    // 86): the background and bars render at 20fps at most,
-                    // so faster analysis only burned CPU and heated the phone.
-                    // blockFrames grows with the hop count, keeping the
-                    // smoothing time constants unchanged.
-                    let hopMultiplier = 4 * (sampleRate > 60_000 ? max(1, Int((sampleRate / 48_000).rounded())) : 1)
+                    let hopMultiplier = sampleRate > 60_000 ? max(1, Int((sampleRate / 48_000).rounded())) : 1
                     hopCounter += 1
                     if hopCounter >= hopMultiplier {
                         analyze(blockFrames: (n / 2) * hopCounter)

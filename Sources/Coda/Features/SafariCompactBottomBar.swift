@@ -1,0 +1,570 @@
+import Combine
+import SwiftUI
+
+/// Focused bottom-bar settings slice so unrelated `SettingsManager` writes (EQ, Bluetooth,
+/// custom sources, chorus preferences, etc.) never trigger bottom-bar SwiftUI re-diffs.
+@MainActor
+final class BottomBarPreferences: ObservableObject {
+    static let shared = BottomBarPreferences()
+
+    @Published private(set) var enhancedFeaturesEnabled: Bool
+    @Published private(set) var safariBarScrollCollapseEnabled: Bool
+    @Published private(set) var appleMusicBarShowSearchTab: Bool
+    @Published private(set) var appleMusicBarLiveLyricsEnabled: Bool
+    @Published private(set) var titleMarqueeEnabled: Bool
+    @Published private(set) var lowPowerMode: Bool
+
+    private var cancellables: Set<AnyCancellable> = []
+
+    private init() {
+        let s = SettingsManager.shared
+        self.enhancedFeaturesEnabled = s.enhancedFeaturesEnabled
+        self.safariBarScrollCollapseEnabled = s.safariBarScrollCollapseEnabled
+        self.appleMusicBarShowSearchTab = s.appleMusicBarShowSearchTab
+        self.appleMusicBarLiveLyricsEnabled = s.appleMusicBarLiveLyricsEnabled
+        self.titleMarqueeEnabled = s.titleMarqueeEnabled
+        self.lowPowerMode = s.lowPowerMode
+
+        s.$enhancedFeaturesEnabled.removeDuplicates().sink { [weak self] in self?.enhancedFeaturesEnabled = $0 }.store(in: &cancellables)
+        s.$safariBarScrollCollapseEnabled.removeDuplicates().sink { [weak self] in self?.safariBarScrollCollapseEnabled = $0 }.store(in: &cancellables)
+        s.$appleMusicBarShowSearchTab.removeDuplicates().sink { [weak self] in self?.appleMusicBarShowSearchTab = $0 }.store(in: &cancellables)
+        s.$appleMusicBarLiveLyricsEnabled.removeDuplicates().sink { [weak self] in self?.appleMusicBarLiveLyricsEnabled = $0 }.store(in: &cancellables)
+        s.$titleMarqueeEnabled.removeDuplicates().sink { [weak self] in self?.titleMarqueeEnabled = $0 }.store(in: &cancellables)
+        s.$lowPowerMode.removeDuplicates().sink { [weak self] in self?.lowPowerMode = $0 }.store(in: &cancellables)
+    }
+}
+
+/// Leaf view that isolates `LyricsCursor` observation strictly to the bottom-bar title/subtitle
+/// labels so lyric line advances never re-diff surrounding glass capsules, buttons, or geometry.
+struct BottomBarLiveTrackLabels: View {
+    let title: String
+    let fallbackSubtitle: String
+    let showsSubtitleWhenNoLyric: Bool
+    let liveLyricsEnabled: Bool
+    let marqueeEnabled: Bool
+    let marqueePrefix: String
+    let trackID: Int
+    let lyrics: ParsedLyrics?
+    var spacing: CGFloat = 1.5
+    var titleFont: Font = .subheadline.weight(.semibold)
+    var subtitleFont: Font = .caption
+    var titleColor: Color = .primary
+    var fallbackSubtitleColor: Color = .secondary
+    var lyricColor: Color = Theme.accent
+    var showsSearchBadge: Bool = false
+
+    @ObservedObject private var lyricsCursor = PlayerService.shared.lyricsCursor
+
+    static func resolvedLiveLyric(enabled: Bool, lyrics: ParsedLyrics?, activeIndex: Int?) -> String? {
+        guard enabled,
+              let lines = lyrics?.lines,
+              !lines.isEmpty,
+              let idx = activeIndex,
+              lines.indices.contains(idx) else {
+            return nil
+        }
+        let text = lines[idx].text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty ? nil : text
+    }
+
+    var body: some View {
+        let liveLyric = Self.resolvedLiveLyric(
+            enabled: liveLyricsEnabled,
+            lyrics: lyrics,
+            activeIndex: lyricsCursor.activeIndex
+        )
+        let showsSecondary = liveLyric != nil || showsSubtitleWhenNoLyric
+        let subtitleText = liveLyric ?? fallbackSubtitle
+        let subtitleColor = liveLyric != nil ? lyricColor : fallbackSubtitleColor
+        let effectiveSubtitleFont = liveLyric != nil ? subtitleFont.weight(.medium) : subtitleFont
+
+        Group {
+            if marqueeEnabled {
+                SyncedMarqueePair(
+                    resetKey: "\(marqueePrefix):\(trackID):\(title):\(subtitleText):\(showsSecondary)",
+                    spacing: spacing,
+                    alignment: .leading,
+                    showsSecondary: showsSecondary,
+                    pauseDuration: liveLyric != nil ? 0.9 : 1.6,
+                    speed: liveLyric != nil ? 34 : 28
+                ) {
+                    titleRow
+                } secondary: {
+                    Text(subtitleText)
+                        .font(effectiveSubtitleFont)
+                        .foregroundStyle(subtitleColor)
+                        .lineLimit(1)
+                }
+            } else {
+                VStack(alignment: .leading, spacing: spacing) {
+                    titleRow
+                    if showsSecondary {
+                        Text(subtitleText)
+                            .font(effectiveSubtitleFont)
+                            .foregroundStyle(subtitleColor)
+                            .lineLimit(1)
+                            .animation(.easeInOut(duration: 0.16), value: liveLyric)
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var titleRow: some View {
+        HStack(spacing: 4) {
+            if showsSearchBadge {
+                Image(systemName: "safari.fill")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(Color.accentColor)
+            }
+            Text(title)
+                .font(titleFont)
+                .foregroundStyle(titleColor)
+                .lineLimit(1)
+        }
+    }
+}
+
+/// Pure hysteresis state machine deciding whether the Safari / Apple Music collapsible bottom bar
+/// should collapse on downward scroll and expand on upward scroll / near top.
+struct SafariBarScrollCollapsePolicy {
+    static let topExpandThreshold: CGFloat = 12
+    static let collapseMinOffset: CGFloat = 20
+    static let collapseDistanceThreshold: CGFloat = 16
+    static let expandDistanceThreshold: CGFloat = 12
+
+    private(set) var isCollapsed: Bool = false
+    private var lastOffset: CGFloat = 0
+    private var directionAnchor: CGFloat = 0
+    private var scrollingDown: Bool = false
+
+    mutating func reset() {
+        isCollapsed = false
+        lastOffset = 0
+        directionAnchor = 0
+        scrollingDown = false
+    }
+
+    /// Updates state from vertical content offset relative to the top content inset (`>= 0` when scrolled down).
+    /// When `maxScrollableOffset` is supplied, rubber-band bouncing past the bottom edge will not falsely re-expand the bar.
+    @discardableResult
+    mutating func update(relativeOffsetY: CGFloat, isUserInteracting: Bool, maxScrollableOffset: CGFloat? = nil) -> Bool {
+        let rawClamped = max(0, relativeOffsetY)
+        let clamped: CGFloat
+        if let maxScrollableOffset, maxScrollableOffset > Self.topExpandThreshold {
+            // Ignore bottom rubber-band bounce oscillations so the bar stays stably collapsed at the bottom.
+            if rawClamped >= maxScrollableOffset - 2 && isCollapsed {
+                lastOffset = min(rawClamped, maxScrollableOffset)
+                directionAnchor = lastOffset
+                return isCollapsed
+            }
+            clamped = min(rawClamped, maxScrollableOffset)
+        } else {
+            clamped = rawClamped
+        }
+        if clamped <= Self.topExpandThreshold {
+            isCollapsed = false
+            lastOffset = clamped
+            directionAnchor = clamped
+            scrollingDown = false
+            return isCollapsed
+        }
+        guard isUserInteracting else {
+            lastOffset = clamped
+            directionAnchor = clamped
+            return isCollapsed
+        }
+        let delta = clamped - lastOffset
+        if abs(delta) < 0.5 { return isCollapsed }
+        let nowDown = delta > 0
+        if nowDown != scrollingDown {
+            scrollingDown = nowDown
+            directionAnchor = lastOffset
+        }
+        lastOffset = clamped
+        let traveled = abs(clamped - directionAnchor)
+        if nowDown && clamped >= Self.collapseMinOffset && traveled >= Self.collapseDistanceThreshold {
+            isCollapsed = true
+        } else if !nowDown && traveled >= Self.expandDistanceThreshold {
+            isCollapsed = false
+        }
+        return isCollapsed
+    }
+}
+
+#if os(iOS)
+import UIKit
+
+/// Shared scroll-collapse coordinator for the Safari compact bottom bar (all iOS versions)
+/// and the iOS 16–18 fallback Apple Music collapsible bottom bar.
+@MainActor
+final class SafariBarScrollController: ObservableObject {
+    static let shared = SafariBarScrollController()
+
+    @Published private(set) var isCollapsed: Bool = false
+    private var policy = SafariBarScrollCollapsePolicy()
+    private var activeScrollID: ObjectIdentifier?
+    /// Fast non-observed cache so 120Hz scroll-offset KVO exits in O(1) when collapse tracking is inactive.
+    private(set) var isCollapseTrackingEnabled: Bool = false
+    private var cancellables: Set<AnyCancellable> = []
+
+    private init() {
+        let s = SettingsManager.shared
+        let sync: () -> Void = { [weak self] in
+            guard let self else { return }
+            let enabled = s.enhancedFeaturesEnabled
+                && s.safariBarScrollCollapseEnabled
+                && (s.iosBottomBarStyle == .safariCompact || s.iosBottomBarStyle == .appleMusicCollapsible)
+            self.isCollapseTrackingEnabled = enabled
+            if !enabled && self.isCollapsed {
+                self.expand()
+            }
+        }
+        sync()
+        Publishers.CombineLatest3(
+            s.$enhancedFeaturesEnabled.removeDuplicates(),
+            s.$iosBottomBarStyle.removeDuplicates(),
+            s.$safariBarScrollCollapseEnabled.removeDuplicates()
+        )
+        .sink { _ in sync() }
+        .store(in: &cancellables)
+    }
+
+    func handleScroll(scrollView: UIScrollView) {
+        guard isCollapseTrackingEnabled else { return }
+        // Only track scrollable vertical pages (ignore tiny non-scrolling containers or horizontal shelves).
+        guard scrollView.contentSize.height > scrollView.bounds.height + 60 else { return }
+        let id = ObjectIdentifier(scrollView)
+        let relativeY = scrollView.contentOffset.y + scrollView.adjustedContentInset.top
+        if activeScrollID != id {
+            activeScrollID = id
+            policy.reset()
+            if relativeY <= SafariBarScrollCollapsePolicy.topExpandThreshold && isCollapsed {
+                isCollapsed = false
+            }
+            return
+        }
+        let interacting = scrollView.isDragging || scrollView.isDecelerating
+        let maxScroll = max(0, scrollView.contentSize.height - scrollView.bounds.height
+            + scrollView.adjustedContentInset.top + scrollView.adjustedContentInset.bottom)
+        let next = policy.update(relativeOffsetY: relativeY, isUserInteracting: interacting, maxScrollableOffset: maxScroll)
+        if next != isCollapsed {
+            withAnimation(.spring(response: 0.44, dampingFraction: 0.84, blendDuration: 0.12)) {
+                isCollapsed = next
+            }
+        }
+    }
+
+    func expand() {
+        policy.reset()
+        if isCollapsed {
+            withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                isCollapsed = false
+            }
+        }
+    }
+}
+
+/// Safari-style ultra-compact Liquid Glass bottom bar for iPhone portrait:
+/// - Left glass circle: 推荐 (Home)
+/// - Center glass capsule: Now Playing mini capsule
+///   - Tap: open full-screen Now Playing (or expand when scroll-collapsed)
+///   - Swipe Left / Right: Next / Previous song
+///   - Swipe Up: jump straight into 探索 (Explore / Search)
+///   - Optional live synced lyrics subtitle when `appleMusicBarLiveLyricsEnabled` is on
+/// - Right glass circle: 音乐库 (Library)
+/// - Scroll down: smoothly shrinks into a sleek bottom mini-capsule just like iOS Safari;
+///   scroll up or tap to expand back.
+struct SafariCompactBottomBar: View {
+    @Binding var selectedTab: IOSTab
+    let onReselect: (IOSTab) -> Void
+    let transitionNamespace: Namespace.ID
+
+    @EnvironmentObject private var player: PlayerService
+    @ObservedObject private var prefs = BottomBarPreferences.shared
+    @ObservedObject private var scrollController = SafariBarScrollController.shared
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.scenePhase) private var scenePhase
+
+    @State private var dragOffset: CGSize = .zero
+    @State private var activeSwipeHint: String?
+    @State private var swipeUpHapticFired = false
+
+    private var isCollapsed: Bool {
+        prefs.safariBarScrollCollapseEnabled
+            && scrollController.isCollapsed
+            && activeSwipeHint == nil
+            && dragOffset == .zero
+    }
+
+    private var liveLyricsEnabled: Bool {
+        prefs.enhancedFeaturesEnabled && prefs.appleMusicBarLiveLyricsEnabled && player.hasCurrentTrack
+    }
+
+    private var hasCollapsedLiveLyrics: Bool {
+        liveLyricsEnabled && !(player.lyrics?.lines.isEmpty ?? true)
+    }
+
+    private let circleSize: CGFloat = 52
+    private var capsuleHeight: CGFloat {
+        isCollapsed ? (hasCollapsedLiveLyrics ? 44 : 38) : 52
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let totalWidth = max(240, geo.size.width)
+            let sideSpacing: CGFloat = 10
+            let expandedCenterWidth = max(140, totalWidth - circleSize * 2 - sideSpacing * 2)
+            let collapsedCenterWidth = min(max(196, totalWidth * 0.62), 238)
+            let centerWidth: CGFloat = isCollapsed ? collapsedCenterWidth : expandedCenterWidth
+
+            // Keep each glass pill/orb in its own independent coordinate frame (NO outer
+            // `GlassEffectContainer` bridging `.scaleEffect`/`.offset` across collapsing orbs),
+            // keeping iOS 26/27 Liquid Glass crisp and perfectly aligned.
+            ZStack(alignment: .bottom) {
+                if !isCollapsed {
+                    HStack(spacing: sideSpacing) {
+                        // Left circular glass button: 推荐 (Home)
+                        Button {
+                            dismissKeyboardIfNeeded()
+                            triggerLightHaptic()
+                            scrollController.expand()
+                            if selectedTab == .home {
+                                onReselect(.home)
+                            } else {
+                                selectedTab = .home
+                            }
+                        } label: {
+                            Image(systemName: selectedTab == .home ? "house.fill" : "house")
+                                .font(.system(size: 20, weight: .semibold))
+                                .foregroundStyle(selectedTab == .home ? Color.accentColor : Color.secondary)
+                                .frame(width: circleSize, height: circleSize)
+                                .compatGlass(interactive: true, in: Circle())
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .blocksTouchPassThrough(in: Circle())
+                        .accessibilityLabel("推荐")
+
+                        Spacer(minLength: expandedCenterWidth)
+
+                        // Right circular glass button: 音乐库 (Library)
+                        Button {
+                            dismissKeyboardIfNeeded()
+                            triggerLightHaptic()
+                            scrollController.expand()
+                            if selectedTab == .library {
+                                onReselect(.library)
+                            } else {
+                                selectedTab = .library
+                            }
+                        } label: {
+                            Image(uiImage: LibraryStackIcon.tabBarImage)
+                                .renderingMode(.template)
+                                .resizable()
+                                .scaledToFit()
+                                .frame(width: 22, height: 22)
+                                .foregroundStyle(selectedTab == .library ? Color.accentColor : Color.secondary)
+                                .frame(width: circleSize, height: circleSize)
+                                .compatGlass(interactive: true, in: Circle())
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .blocksTouchPassThrough(in: Circle())
+                        .accessibilityLabel("音乐库")
+                    }
+                    .frame(width: totalWidth, height: circleSize, alignment: .center)
+                    .transition(.opacity.combined(with: .scale(scale: 0.86)))
+                }
+
+                // Center swipeable floating mini-player capsule — smoothly narrows, compresses & sinks toward home bar
+                centerCapsule
+                    .frame(width: centerWidth, height: capsuleHeight)
+                    .offset(x: dragOffset.width, y: dragOffset.height + (isCollapsed ? 4 : 0))
+                    .nowPlayingTransitionSource(in: transitionNamespace)
+                    .gesture(capsuleSwipeGesture)
+                    .zIndex(2)
+            }
+            .frame(width: totalWidth, height: circleSize, alignment: .bottom)
+        }
+        .frame(height: circleSize)
+        .padding(.horizontal, 14)
+        .overlay(alignment: .top) {
+            if let hint = activeSwipeHint {
+                Text(hint)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 5)
+                    .compatGlass(interactive: false, in: Capsule())
+                    .offset(y: -46 + min(0, dragOffset.height * 0.6))
+                    .allowsHitTesting(false)
+                    .transition(.opacity.combined(with: .scale(scale: 0.9)))
+            }
+        }
+        .zIndex(50)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("safariCompactBottomBar")
+        .animation(.spring(response: 0.42, dampingFraction: 0.84, blendDuration: 0.12), value: isCollapsed)
+        .animation(.interactiveSpring(response: 0.28, dampingFraction: 0.78), value: dragOffset)
+        .animation(.easeOut(duration: 0.16), value: activeSwipeHint)
+        .onChange(of: selectedTab) { _ in
+            scrollController.expand()
+        }
+    }
+
+    private var centerCapsule: some View {
+        let marqueeOn = prefs.titleMarqueeEnabled && player.isPlaying && !prefs.lowPowerMode && !player.showNowPlaying && scenePhase == .active
+        let thumbSize: CGFloat = isCollapsed ? (hasCollapsedLiveLyrics ? 28 : 26) : 36
+        return HStack(spacing: isCollapsed ? 8 : 10) {
+            // Cover thumbnail (or subtle Explore indicator when idle)
+            ZStack {
+                if let track = player.currentTrack {
+                    CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(120), animated: false)
+                        .frame(width: thumbSize, height: thumbSize)
+                        .clipShape(RoundedRectangle(cornerRadius: isCollapsed ? 7 : 10, style: .continuous))
+                } else {
+                    RoundedRectangle(cornerRadius: isCollapsed ? 7 : 10, style: .continuous)
+                        .fill(Color.primary.opacity(0.08))
+                        .frame(width: thumbSize, height: thumbSize)
+                        .overlay(
+                            Image(systemName: selectedTab == .search ? "safari.fill" : "music.note")
+                                .font(.system(size: isCollapsed ? 12 : 16, weight: .semibold))
+                                .foregroundStyle(selectedTab == .search ? Color.accentColor : Color.secondary)
+                        )
+                }
+            }
+
+            BottomBarLiveTrackLabels(
+                title: player.currentTrack?.name ?? "未在播放",
+                fallbackSubtitle: subtitleText,
+                showsSubtitleWhenNoLyric: !isCollapsed || hasCollapsedLiveLyrics,
+                liveLyricsEnabled: liveLyricsEnabled,
+                marqueeEnabled: marqueeOn && !isCollapsed,
+                marqueePrefix: "safari:\(isCollapsed)",
+                trackID: player.currentTrack?.id ?? 0,
+                lyrics: player.lyrics,
+                spacing: isCollapsed ? 0.5 : 1.5,
+                titleFont: isCollapsed ? .caption.weight(.semibold) : .subheadline.weight(.semibold),
+                subtitleFont: isCollapsed ? .system(size: 10.5) : .caption2,
+                titleColor: .primary,
+                fallbackSubtitleColor: .secondary,
+                lyricColor: Theme.accent,
+                showsSearchBadge: selectedTab == .search
+            )
+
+            Button {
+                triggerLightHaptic()
+                if player.hasCurrentTrack {
+                    player.togglePlayPause()
+                } else {
+                    scrollController.expand()
+                    selectedTab = .search
+                }
+            } label: {
+                Image(systemName: player.hasCurrentTrack ? (player.isPlaying ? "pause.fill" : "play.fill") : "magnifyingglass")
+                    .font(.system(size: isCollapsed ? 13 : 14.5, weight: .bold))
+                    .foregroundStyle(.primary)
+                    .frame(width: isCollapsed ? 28 : 36, height: isCollapsed ? 28 : 36)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
+        }
+        .padding(.leading, isCollapsed ? 7 : 8)
+        .padding(.trailing, isCollapsed ? 8 : 10)
+        .frame(height: capsuleHeight)
+        .frame(maxWidth: .infinity)
+        .compatGlass(interactive: true, in: Capsule())
+        .contentShape(Capsule())
+        .onTapGesture {
+            dismissKeyboardIfNeeded()
+            if isCollapsed {
+                triggerLightHaptic()
+                scrollController.expand()
+                return
+            }
+            if player.hasCurrentTrack {
+                player.showNowPlaying = true
+            } else {
+                selectedTab = .search
+            }
+        }
+        .blocksTouchPassThrough(in: Capsule())
+    }
+
+    private var subtitleText: String {
+        if let track = player.currentTrack {
+            if !track.artistNames.isEmpty {
+                return track.artistNames
+            }
+            return track.album.name
+        }
+        return "上划进探索 · 左右滑切歌"
+    }
+
+    private var capsuleSwipeGesture: some Gesture {
+        DragGesture(minimumDistance: 14, coordinateSpace: .local)
+            .onChanged { value in
+                let dx = value.translation.width
+                let dy = value.translation.height
+                if abs(dy) > abs(dx) && dy < 0 {
+                    dragOffset = CGSize(width: 0, height: max(-22, dy * 0.35))
+                    if dy < -26 {
+                        if !swipeUpHapticFired {
+                            swipeUpHapticFired = true
+                            triggerLightHaptic()
+                        }
+                        activeSwipeHint = "松手进入探索"
+                    } else {
+                        activeSwipeHint = "上划进入探索"
+                    }
+                } else if HostFeature.swipeToSkip.enabled() && abs(dx) > abs(dy) {
+                    dragOffset = CGSize(width: max(-26, min(26, dx * 0.32)), height: 0)
+                    if dx < -24 {
+                        activeSwipeHint = "下一首"
+                    } else if dx > 24 {
+                        activeSwipeHint = "上一首"
+                    } else {
+                        activeSwipeHint = nil
+                    }
+                }
+            }
+            .onEnded { value in
+                let dx = value.translation.width
+                let dy = value.translation.height
+                dragOffset = .zero
+                activeSwipeHint = nil
+                swipeUpHapticFired = false
+
+                if dy < -32 && abs(dy) > abs(dx) {
+                    triggerLightHaptic()
+                    if selectedTab == .search {
+                        onReselect(.search)
+                    } else {
+                        selectedTab = .search
+                    }
+                } else if HostFeature.swipeToSkip.enabled() && abs(dx) > 36 && abs(dx) > abs(dy) {
+                    guard player.hasCurrentTrack else { return }
+                    let impact = UIImpactFeedbackGenerator(style: .medium)
+                    impact.impactOccurred()
+                    if dx < 0 {
+                        player.next()
+                    } else {
+                        player.previous()
+                    }
+                }
+            }
+    }
+
+    private func dismissKeyboardIfNeeded() {
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+    }
+
+    private func triggerLightHaptic() {
+        let impact = UIImpactFeedbackGenerator(style: .light)
+        impact.impactOccurred()
+    }
+}
+#endif

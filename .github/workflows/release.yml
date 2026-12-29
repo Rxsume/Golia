@@ -8,7 +8,7 @@ permissions:
   contents: write
 
 env:
-  APP_NAME: Golia
+  APP_NAME: Coda
   SPARKLE_VERSION: "2.9.5"
   SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
   CODA_SPARKLE_PUBLIC_ED_KEY: ${{ vars.CODA_SPARKLE_PUBLIC_ED_KEY }}
