@@ -499,7 +499,6 @@ struct CustomSourcesPresenter: ViewModifier {
             }
     }
 }
-}
 
 /// Built-in 音源合集: the AnhePlayer source catalog
 /// (https://anhe-player.loc.cc/sources/), fetched live with its 4-hourly
@@ -655,3 +654,6 @@ struct CustomSourceCatalogView: View {
             error = nil
         } catch {
             if entries.isEmpty { self.error = String(localized: "拉取音源合集失败：\(error.localizedDescription)") }
+        }
+    }
+}
